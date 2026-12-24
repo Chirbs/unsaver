@@ -7,6 +7,10 @@
   const keepFirstInput = document.getElementById("keep-first");
   const keepLastInput = document.getElementById("keep-last");
   const removeLastInput = document.getElementById("remove-last");
+  const tiktokKeepFirstInput = document.getElementById("tiktok-keep-first");
+  const tiktokKeepLastInput = document.getElementById("tiktok-keep-last");
+  const tiktokRemoveLastInput = document.getElementById("tiktok-remove-last");
+  const hasTiktokSettings = Boolean(tiktokKeepFirstInput && tiktokKeepLastInput && tiktokRemoveLastInput);
   const saveButton = document.getElementById("save");
   const status = document.getElementById("settings-status");
 
@@ -47,6 +51,15 @@
     if (settings.removeLast > 0 && (settings.keepFirst > 0 || settings.keepLast > 0)) {
       throw new Error("Для быстрого теста установите оба диапазона «Первые добавленные» и «Последние добавленные» в 0");
     }
+    if (hasTiktokSettings) {
+      settings.tiktokKeepFirst = readCount(tiktokKeepFirstInput, "TikTok keepFirst");
+      settings.tiktokKeepLast = readCount(tiktokKeepLastInput, "TikTok keepLast");
+      settings.tiktokRemoveLast = readCount(tiktokRemoveLastInput, "TikTok: пробный режим");
+      if (settings.tiktokRemoveLast > 0 &&
+          (settings.tiktokKeepFirst > 0 || settings.tiktokKeepLast > 0)) {
+        throw new Error("Для TikTok пробного режима оба диапазона должны быть 0");
+      }
+    }
     return settings;
   }
 
@@ -64,7 +77,10 @@
         keepFirst: 0,
         keepLast: 0,
         removeLast: 0,
-        fastMode: false
+        fastMode: false,
+        tiktokKeepFirst: 0,
+        tiktokKeepLast: 0,
+        tiktokRemoveLast: 0
       });
       fastModeInput.checked = stored.fastMode === true;
       delayInput.value = String(fastModeInput.checked
@@ -73,6 +89,11 @@
       keepFirstInput.value = String(Core.normalizeCount(stored.keepFirst));
       keepLastInput.value = String(Core.normalizeCount(stored.keepLast));
       removeLastInput.value = String(Core.normalizeCount(stored.removeLast));
+      if (hasTiktokSettings) {
+        tiktokKeepFirstInput.value = String(Core.normalizeCount(stored.tiktokKeepFirst));
+        tiktokKeepLastInput.value = String(Core.normalizeCount(stored.tiktokKeepLast));
+        tiktokRemoveLastInput.value = String(Core.normalizeCount(stored.tiktokRemoveLast));
+      }
       syncFastMode();
     } catch (_) {
       showStatus("Не удалось прочитать настройки", true);
@@ -89,10 +110,15 @@
       keepFirstInput.value = String(settings.keepFirst);
       keepLastInput.value = String(settings.keepLast);
       removeLastInput.value = String(settings.removeLast);
+      if (hasTiktokSettings) {
+        tiktokKeepFirstInput.value = String(settings.tiktokKeepFirst);
+        tiktokKeepLastInput.value = String(settings.tiktokKeepLast);
+        tiktokRemoveLastInput.value = String(settings.tiktokRemoveLast);
+      }
       syncFastMode();
       showStatus(settings.fastMode
-        ? "Сохранено. Быстрый режим включён: 250 мс, лимит 600 запросов/5 минут. Откройте или обновите вкладку Instagram."
-        : "Сохранено. Откройте или обновите вкладку Instagram.");
+        ? "Сохранено. Быстрый режим Instagram включён: 250 мс, лимит 600 запросов/5 минут. Обновите открытую вкладку."
+        : "Сохранено. Обновите открытую вкладку Instagram или TikTok.");
     } catch (error) {
       showStatus(error.message || "Не удалось сохранить настройки", true);
     } finally {
@@ -101,7 +127,8 @@
   });
 
   fastModeInput.addEventListener("change", syncFastMode);
-  for (const input of [delayInput, keepFirstInput, keepLastInput, removeLastInput]) {
+  for (const input of [delayInput, keepFirstInput, keepLastInput, removeLastInput,
+    ...(hasTiktokSettings ? [tiktokKeepFirstInput, tiktokKeepLastInput, tiktokRemoveLastInput] : [])]) {
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter") saveButton.click();
     });

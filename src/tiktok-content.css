@@ -47,6 +47,45 @@
   font-size: 11px;
 }
 
+#unsaver-tiktok-capture-panel .unsaver-tiktok-keep-settings,
+#unsaver-tiktok-capture-panel .unsaver-tiktok-quick-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px;
+  border: 1px solid #3f3f3f;
+  border-radius: 8px;
+  background: #222222;
+}
+
+#unsaver-tiktok-capture-panel .unsaver-tiktok-keep-title,
+#unsaver-tiktok-capture-panel .unsaver-tiktok-count-label {
+  color: #e8e8e8;
+  font-size: 12px;
+}
+
+#unsaver-tiktok-capture-panel .unsaver-tiktok-count-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+#unsaver-tiktok-capture-panel .unsaver-tiktok-count-input {
+  width: 82px;
+  min-height: 30px;
+  padding: 4px 7px;
+  border: 1px solid #555555;
+  border-radius: 6px;
+  background: #111111;
+  color: #ffffff;
+  font: inherit;
+}
+
+#unsaver-tiktok-capture-panel .unsaver-tiktok-quick-settings .unsaver-tiktok-note {
+  margin: 0;
+}
+
 #unsaver-tiktok-capture-panel .unsaver-tiktok-status {
   margin: 0;
   overflow-wrap: anywhere;

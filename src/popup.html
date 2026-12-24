@@ -41,6 +41,24 @@
         <p class="hint">0 — обычный режим. 5 — только до 5 newest-saved (первые 5 в newest-first выдаче Instagram), без остальных страниц. Для быстрого теста оба диапазона должны быть 0.</p>
       </div>
       <p class="hint">0 — не оставлять. «Первые добавленные» — oldest-saved; «Последние добавленные» — newest-saved. При newest-first API первые добавленные берутся с конца списка. Если заданы оба поля, останутся оба диапазона, а не только второе число.</p>
+
+      <fieldset class="keep-settings tiktok-settings">
+        <legend>TikTok: оставить в Saved</legend>
+        <div class="count-row">
+          <label for="tiktok-keep-first">keepFirst — конец Saved API</label>
+          <input id="tiktok-keep-first" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
+        </div>
+        <div class="count-row">
+          <label for="tiktok-keep-last">keepLast — начало Saved API</label>
+          <input id="tiktok-keep-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
+        </div>
+      </fieldset>
+      <div class="field quick-field tiktok-settings">
+        <label for="tiktok-remove-last">TikTok: пробный режим — удалить только первые</label>
+        <input id="tiktok-remove-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
+        <p class="hint">0 — обычный режим. Например, 5 ограничивает запуск пятью первыми ID в порядке Saved API. Для пробного режима оба TikTok-диапазона должны быть 0. Порядок берётся из API, без сортировки по createTime.</p>
+      </div>
+      <p class="hint">Для TikTok диапазоны применяются к полному Saved-списку до исключения известных коллекций. При пересечении диапазонов удаление останавливается, чтобы ничего не потерять.</p>
       <p id="settings-status" class="settings-status" role="status" aria-live="polite"></p>
       <button id="save" class="save-button" type="button">Сохранить настройки</button>
       <p class="hint">Пауза применяется к unsave. Обычный режим использует 1500 мс; быстрый режим включается отдельным переключателем выше. Меньшая пауза увеличивает нагрузку на сервис.</p>
