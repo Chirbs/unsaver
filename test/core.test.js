@@ -21,6 +21,7 @@ function clientWithFetch(fetchImpl, options) {
     fetchImpl,
     getCsrfToken: () => "test-csrf",
     delayMs: 0,
+    listDelayMs: 0,
     maxRequestsPerWindow: 1000,
     sleepImpl: async () => {},
     ...options
@@ -109,7 +110,7 @@ test("run lists every page and unsaves each unique media id", async () => {
   const result = await client.run();
   assert.deepEqual(result, { total: 2, remove: 2, kept: 0, unsaved: 2, skipped: 0 });
   assert.equal(requests.length, 4);
-  assert.match(requests[0].url, /page_size=50/);
+  assert.match(requests[0].url, /page_size=100/);
   assert.match(requests[1].url, /max_id=cursor-1/);
   assert.match(requests[2].url, /\/api\/v1\/web\/save\/111\/unsave\/$/);
   assert.match(requests[3].url, /\/api\/v1\/web\/save\/222\/unsave\/$/);
@@ -137,6 +138,46 @@ test("run unsaves only the middle when first and last items are kept", async () 
   assert.deepEqual(result, { total: 5, remove: 3, kept: 2, unsaved: 3, skipped: 0 });
 });
 
+test("run stops after three consecutive 404 responses", async () => {
+  let unsaveRequests = 0;
+  const client = clientWithFetch(async (url) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, {
+        items: [1, 2, 3, 4, 5].map((id) => ({ media: { pk: id } })),
+        more_available: false
+      });
+    }
+    unsaveRequests += 1;
+    return jsonResponse(404, { message: "Not found" });
+  });
+
+  await assert.rejects(
+    () => client.run(),
+    (error) => error.status === 404 && /диагностику/.test(error.message)
+  );
+  assert.equal(unsaveRequests, 3);
+});
+
+test("an isolated 404 is skipped without stopping later unsaves", async () => {
+  let unsaveRequests = 0;
+  const client = clientWithFetch(async (url) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, {
+        items: [1, 2, 3].map((id) => ({ media: { pk: id } })),
+        more_available: false
+      });
+    }
+    unsaveRequests += 1;
+    return unsaveRequests === 1
+      ? jsonResponse(404, { message: "Already gone" })
+      : jsonResponse(200, { status: "ok" });
+  });
+
+  const result = await client.run();
+  assert.equal(unsaveRequests, 3);
+  assert.deepEqual(result, { total: 3, remove: 3, kept: 0, unsaved: 2, skipped: 1 });
+});
+
 test("pace applies the configured delay between requests", async () => {
   let now = 0;
   const sleeps = [];
@@ -159,6 +200,48 @@ test("pace applies the configured delay between requests", async () => {
 
   await client.run();
   assert.deepEqual(sleeps, [100, 100]);
+});
+
+test("list pages use a short delay while unsave keeps its configured delay", async () => {
+  let now = 0;
+  const sleeps = [];
+  const client = clientWithFetch(async (url) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      if (url.includes("max_id=cursor-1")) return jsonResponse(200, { items: [], more_available: false });
+      return jsonResponse(200, {
+        items: [{ media: { pk: 111 } }],
+        more_available: true,
+        next_max_id: "cursor-1"
+      });
+    }
+    return jsonResponse(200, { status: "ok" });
+  }, {
+    delayMs: 1500,
+    listDelayMs: 50,
+    now: () => now,
+    sleepImpl: async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+    }
+  });
+
+  await client.run();
+  assert.deepEqual(sleeps, [50, 1500]);
+});
+
+test("list falls back to the previous page size when Instagram rejects 100", async () => {
+  const urls = [];
+  const client = clientWithFetch(async (url) => {
+    urls.push(url);
+    if (url.includes("page_size=100")) return jsonResponse(400, { message: "bad page size" });
+    return jsonResponse(200, { items: [], more_available: false });
+  });
+
+  const ids = await client.listAll();
+  assert.deepEqual(ids, []);
+  assert.equal(urls.length, 2);
+  assert.match(urls[0], /page_size=100/);
+  assert.match(urls[1], /page_size=50/);
 });
 
 test("pace enforces the rolling request window", async () => {

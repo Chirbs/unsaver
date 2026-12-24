@@ -12,7 +12,7 @@
       <p class="description">Удаление сохранённых публикаций Instagram с контролируемой паузой.</p>
 
       <div class="field">
-        <label for="delay">Пауза между запросами, мс</label>
+        <label for="delay">Пауза между удалениями, мс</label>
         <input id="delay" class="number-input" type="number" min="500" max="10000" step="100" value="1500" inputmode="numeric">
       </div>
 
@@ -30,13 +30,14 @@
       <p class="hint">0 — не оставлять. Порядок — как в списке Instagram. Например, «оставить первые 10» означает: первые = 10, последние = 0.</p>
       <p id="settings-status" class="settings-status" role="status" aria-live="polite"></p>
       <button id="save" class="save-button" type="button">Сохранить настройки</button>
-      <p class="hint">Рекомендуется пауза 1500 мс. Меньшая пауза ускоряет работу, но увеличивает нагрузку на сервис.</p>
+      <p class="hint">Пауза применяется к unsave. Список загружается отдельным быстрым режимом. Рекомендуется 1500 мс; меньшая пауза увеличивает нагрузку на сервис.</p>
 
       <ol class="instructions">
         <li>Войдите в Instagram в этом профиле Chrome.</li>
         <li>Откройте <code>/ваш-username/saved/all-posts/</code>.</li>
         <li>Нажмите «Удалить сохранённые» и подтвердите действие.</li>
       </ol>
+      <p class="hint">После запуска на панели Instagram появится кнопка «Диагностика JSON» для скачивания отчёта.</p>
 
       <a href="https://www.instagram.com/" target="_blank" rel="noopener noreferrer">Открыть Instagram</a>
       <p class="warning">Расширение не запрашивает пароль и не отправляет данные на свой сервер. Автоматизация может нарушать правила Instagram; пауза не гарантирует отсутствие блокировки.</p>
