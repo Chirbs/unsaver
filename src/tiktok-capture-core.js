@@ -1332,6 +1332,29 @@
     return Array.from(saved).filter((id) => !collected.has(id));
   }
 
+  // Best-effort removal may continue when collection enumeration is incomplete
+  // or a collection response has no usable list. Explicit TikTok status/HTTP
+  // errors still stop the operation; they are not guessed away.
+  const BEST_EFFORT_COLLECTION_ERRORS = new Set([
+    "INCOMPLETE_COLLECTION",
+    "INCOMPLETE_COLLECTION_LIST",
+    "MISSING_ENVELOPE",
+    "UNKNOWN_LIST",
+    "UNKNOWN_PAGINATION",
+    "AMBIGUOUS_PAGINATION",
+    "INVALID_CURSOR",
+    "INVALID_TOTAL",
+    "AMBIGUOUS_TOTAL",
+    "EMPTY_PAGE",
+    "PAGINATION_STALLED",
+    "CURSOR_LOOP",
+    "TOO_MANY_PAGES"
+  ]);
+
+  function isBestEffortCollectionError(error) {
+    return Boolean(error && BEST_EFFORT_COLLECTION_ERRORS.has(error.code));
+  }
+
   async function collectLists(options) {
     const settings = options || {};
     const strict = settings.strict === true;
@@ -1427,6 +1450,14 @@
         for (const id of pageIds) {
           if (id) seenItemIds.add(id);
         }
+        // A later collection page can be malformed or incomplete. In
+        // best-effort mode retain IDs from earlier pages immediately instead
+        // of losing the whole collection when walk() throws.
+        if (bestEffort && kind === "collectionItems") {
+          for (const id of pageIds) {
+            if (id) collectionItemIds.add(id);
+          }
+        }
         items.push(...page.items);
         pages += 1;
         if (kind === "favorites") {
@@ -1476,7 +1507,7 @@
       }
       summary.collections = collections.length;
     } catch (error) {
-      if (strict) throw error;
+      if (strict && (!bestEffort || !isBestEffortCollectionError(error))) throw error;
       errors.push(error);
     }
 
@@ -1519,7 +1550,7 @@
           errors.push(error);
         }
       } catch (error) {
-        if (strict) throw error;
+        if (strict && (!bestEffort || !isBestEffortCollectionError(error))) throw error;
         errors.push(error);
       }
     }
@@ -1566,10 +1597,8 @@
     const bestEffort = settings.bestEffort !== false;
     const result = await collectLists({ ...settings, strict: true, bestEffort });
     if (!result.complete) {
-      const onlyCollectionTotalsIncomplete = result.errors.every((error) =>
-        error.code === "INCOMPLETE_COLLECTION" || error.code === "INCOMPLETE_COLLECTION_LIST"
-      );
-      if (!bestEffort || !onlyCollectionTotalsIncomplete) {
+      const onlyCollectionEnumerationIncomplete = result.errors.every(isBestEffortCollectionError);
+      if (!bestEffort || !onlyCollectionEnumerationIncomplete) {
         throw new CaptureError("Полный union коллекций не получен; удаление запрещено", "INCOMPLETE_ENUMERATION");
       }
     }
