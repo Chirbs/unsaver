@@ -43,6 +43,25 @@ test("extractMediaId supports current and GraphQL-shaped saved items", () => {
   assert.equal(Core.extractMediaId({ media: null }), "");
 });
 
+test("parseJsonPreservingIds keeps large numeric media IDs exact", () => {
+  const parsed = Core.parseJsonPreservingIds('{"pk":3512345678901234567}');
+  assert.equal(parsed.pk, "3512345678901234567");
+});
+
+test("extractMediaId recovers exact digits from a string id after numeric rounding", () => {
+  const rounded = JSON.parse('{"pk":3512345678901234567}').pk;
+  const item = { media: { pk: rounded, id: "3512345678901234567_123" } };
+  assert.equal(Core.extractMediaId(item), "3512345678901234567");
+});
+
+test("extractMediaId refuses an unsafe numeric ID without an exact alternative", () => {
+  const rounded = JSON.parse('{"pk":3512345678901234567}').pk;
+  assert.throws(
+    () => Core.extractMediaId({ media: { pk: rounded } }),
+    /точного строкового представления/
+  );
+});
+
 test("parseSavedPage reads items and a next cursor", () => {
   const parsed = Core.parseSavedPage({
     items: [{ media: { pk: 1 } }],
@@ -408,4 +427,23 @@ test("quick mode rejects retention ranges before making requests", async () => {
     (error) => error.message.includes("Первые") && error.message.includes("Последние")
   );
   assert.equal(requests, 0);
+});
+
+test("quick mode sends the exact large ID from the saved feed", async () => {
+  const requests = [];
+  const exactId = "3512345678901234567";
+  const client = clientWithFetch(async (url) => {
+    requests.push(url);
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200,
+        '{"items":[{"media":{"pk":3512345678901234567,"id":"3512345678901234567_123"}}],"more_available":false}'
+      );
+    }
+    return jsonResponse(200, { status: "ok" });
+  }, { removeLast: 1 });
+
+  const result = await client.run();
+  assert.equal(result.unsaved, 1);
+  assert.equal(requests.filter((url) => url.includes("/api/v1/feed/saved/posts/")).length, 1);
+  assert.match(requests[1], new RegExp(`/api/v1/web/save/${exactId}/unsave/$`));
 });

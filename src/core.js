@@ -23,6 +23,17 @@
   const MAX_PAGES = 1000;
   const MAX_KEEP_COUNT = 1000000;
   const MAX_CONSECUTIVE_NOT_FOUND = 3;
+  const PRESERVED_ID_KEYS = new Set([
+    "pk",
+    "media_id",
+    "mediaId",
+    "media_pk",
+    "id",
+    "next_max_id",
+    "nextMaxId",
+    "end_cursor",
+    "max_id"
+  ]);
 
   class CancelledError extends Error {
     constructor() {
@@ -89,6 +100,36 @@
     return "";
   }
 
+  function parseJsonPreservingIds(text) {
+    return JSON.parse(text, (key, value, context) => {
+      if (
+        PRESERVED_ID_KEYS.has(key) &&
+        typeof value === "number" &&
+        !Number.isSafeInteger(value) &&
+        context &&
+        typeof context.source === "string" &&
+        /^-?\d+$/.test(context.source)
+      ) {
+        // Newer Chrome engines expose the original JSON token to revivers.
+        // Keep the exact digits instead of the rounded JavaScript number.
+        return context.source;
+      }
+      return value;
+    });
+  }
+
+  function mediaIdString(value) {
+    if (typeof value === "number") {
+      return Number.isSafeInteger(value) ? String(value) : "";
+    }
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    // Composite IDs are "<media pk>_<owner id>". The unsave route uses PK.
+    const match = trimmed.match(/^(\d+)(?:_\d+)?$/);
+    return match ? match[1] : trimmed;
+  }
+
   function idString(value) {
     if (typeof value === "number" && Number.isFinite(value)) return String(value);
     if (typeof value === "string" && value.trim()) return value.trim();
@@ -96,21 +137,40 @@
   }
 
   function extractMediaId(item) {
-    if (!item || typeof item !== "object") return idString(item);
+    let hasUnsafeNumericId = false;
+    const readId = (value) => {
+      if (typeof value === "number" && !Number.isSafeInteger(value)) {
+        hasUnsafeNumericId = true;
+        return "";
+      }
+      return mediaIdString(value);
+    };
+    const unsafeError = () => new UnsaverError(
+      "Instagram вернул media ID без точного строкового представления. Обновите страницу и сохраните диагностику"
+    );
+
+    if (!item || typeof item !== "object") {
+      const id = readId(item);
+      if (id) return id;
+      if (hasUnsafeNumericId) throw unsafeError();
+      return "";
+    }
 
     if (typeof item.media === "string" || typeof item.media === "number") {
-      return idString(item.media);
+      const id = readId(item.media);
+      if (id) return id;
     }
 
     const candidates = [item.media, item.node, item.media_item, item];
     for (const candidate of candidates) {
       if (!candidate || typeof candidate !== "object") continue;
       for (const key of ["pk", "media_id", "mediaId", "id"]) {
-        const id = idString(candidate[key]);
+        const id = readId(candidate[key]);
         if (id) return id;
       }
     }
 
+    if (hasUnsafeNumericId) throw unsafeError();
     return "";
   }
 
@@ -356,7 +416,7 @@
 
         let data;
         try {
-          data = JSON.parse(text);
+          data = parseJsonPreservingIds(text);
         } catch (_) {
           if (expectJson) {
             throw new UnsaverError("Instagram вернул не JSON. Возможно, изменился API или нужен повторный вход", status);
@@ -573,6 +633,7 @@
     normalizeCount,
     normalizeDelay,
     normalizeListDelay,
+    parseJsonPreservingIds,
     parseRetryAfter,
     parseSavedPage,
     readCookie,
