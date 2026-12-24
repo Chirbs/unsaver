@@ -1373,6 +1373,28 @@
     return Boolean(error && BEST_EFFORT_COLLECTION_ERRORS.has(error.code));
   }
 
+  // Delete-all can use the favorites IDs returned before a structural
+  // envelope/pagination problem. Explicit TikTok status/HTTP errors and
+  // ambiguous item IDs remain fail-closed.
+  const BEST_EFFORT_FAVORITES_ERRORS = new Set([
+    "INCOMPLETE_FAVORITES",
+    "MISSING_ENVELOPE",
+    "UNKNOWN_LIST",
+    "UNKNOWN_PAGINATION",
+    "AMBIGUOUS_PAGINATION",
+    "INVALID_CURSOR",
+    "INVALID_TOTAL",
+    "AMBIGUOUS_TOTAL",
+    "EMPTY_PAGE",
+    "PAGINATION_STALLED",
+    "CURSOR_LOOP",
+    "TOO_MANY_PAGES"
+  ]);
+
+  function isBestEffortFavoritesError(error) {
+    return Boolean(error && BEST_EFFORT_FAVORITES_ERRORS.has(error.code));
+  }
+
   async function collectLists(options) {
     const settings = options || {};
     const strict = settings.strict === true;
@@ -1593,7 +1615,9 @@
       }
       summary.favoritesComplete = true;
     } catch (error) {
-      if (strict) throw error;
+      if (strict && (!bestEffort || !favoritesOnly || !isBestEffortFavoritesError(error))) {
+        throw error;
+      }
       errors.push(error);
     }
 
@@ -1759,8 +1783,9 @@
     };
 
     // This completes the GET walk before confirmation and before the first
-    // POST. Best-effort mode may use partial collection data, but no POST is
-    // sent until the user has explicitly confirmed that risk.
+    // POST. Best-effort mode may use partial collection data, and delete-all
+    // may use favorites IDs returned before a structural enumeration error.
+    // No POST is sent until the user has explicitly confirmed that risk.
     const enumeration = await enumerateForUnsave({ ...settings, context });
     assertCurrentProfile();
     const ids = enumeration.idsToUnsave.slice();
