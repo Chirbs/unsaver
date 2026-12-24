@@ -41,6 +41,23 @@ test("context prefers the signed-in account and preserves a large device ID", ()
   assert.equal(context.deviceId, "7722735126107751969");
 });
 
+test("context reads native AB versions and web ID metadata from hydration", () => {
+  const context = Core.extractContext({
+    __DEFAULT_SCOPE__: {
+      "webapp.app-context": {
+        user: { secUid: "test-sec-uid", uniqueId: "own-user" },
+        abTestVersion: { versionName: "123,456" },
+        webIdCreatedTime: "1798098487000"
+      }
+    }
+  }, "");
+  assert.equal(context.clientABVersions, "123,456");
+  assert.equal(context.webIdLastTime, "1798098487000");
+  const url = new URL(Core.buildListUrl(context, "favorites", "0"));
+  assert.equal(url.searchParams.get("WebIdLastTime"), "1798098487000");
+  assert.equal(url.searchParams.get("clientABVersions"), "123,456");
+});
+
 test("capture ignores unrelated TikTok requests, including following requests", () => {
   const recorder = new Core.CaptureRecorder();
   const entry = recorder.add({
@@ -250,6 +267,9 @@ test("TikTok list URLs use browser parameters without inventing signatures", () 
     language: "de-DE",
     verifyFp: "test-fingerprint",
     platform: "Win32",
+    browserVersion: "5.0 (Windows)",
+    rootReferer: "https://www.tiktok.com/",
+    clientABVersions: "123,456",
     screenWidth: 1440,
     screenHeight: 900,
     timezone: "Europe/Berlin",
@@ -261,7 +281,16 @@ test("TikTok list URLs use browser parameters without inventing signatures", () 
   assert.equal(favorites.searchParams.get("priority_region"), "DE");
   assert.equal(favorites.searchParams.get("app_language"), "de-DE");
   assert.equal(favorites.searchParams.get("browser_platform"), "Win32");
-  assert.equal(favorites.searchParams.get("os"), "win");
+  assert.equal(favorites.searchParams.get("browser_version"), "5.0 (Windows)");
+  assert.equal(favorites.searchParams.get("os"), "windows");
+  assert.equal(favorites.searchParams.get("data_collection_enabled"), "true");
+  assert.equal(favorites.searchParams.get("from_page"), "user");
+  assert.equal(favorites.searchParams.get("language"), "de-DE");
+  assert.equal(favorites.searchParams.get("webcast_language"), "de-DE");
+  assert.equal(favorites.searchParams.get("root_referer"), "https://www.tiktok.com/");
+  assert.equal(favorites.searchParams.get("user_is_login"), "true");
+  assert.equal(favorites.searchParams.get("clientABVersions"), "123,456");
+  assert.equal(favorites.searchParams.get("count"), "35");
   assert.equal(favorites.searchParams.get("screen_width"), "1440");
   assert.equal(favorites.searchParams.get("screen_height"), "900");
   assert.equal(favorites.searchParams.get("tz_name"), "Europe/Berlin");
@@ -272,7 +301,9 @@ test("TikTok list URLs use browser parameters without inventing signatures", () 
 
   const collections = new URL(Core.buildListUrl(context, "collections", "0"));
   assert.equal(collections.searchParams.get("publicOnly"), "false");
+  assert.equal(collections.searchParams.get("appId"), "1988");
   assert.equal(collections.searchParams.get("post_item_list_request_type"), "0");
+  assert.equal(collections.searchParams.has("clientABVersions"), false);
   const collectionItems = new URL(Core.buildListUrl(
     context,
     "collectionItems",
@@ -280,6 +311,9 @@ test("TikTok list URLs use browser parameters without inventing signatures", () 
     { collectionId: "7000000000000000001" }
   ));
   assert.equal(collectionItems.searchParams.get("sourceType"), "113");
+  assert.equal(collectionItems.searchParams.get("count"), "30");
+  assert.equal(collectionItems.searchParams.get("from_page"), "user");
+  assert.equal(collectionItems.searchParams.get("clientABVersions"), "123,456");
   assert.equal(collectionItems.searchParams.has("needPinnedItemIds"), false);
   assert.equal(collectionItems.searchParams.has("post_item_list_request_type"), false);
 
@@ -467,6 +501,53 @@ test("strict removal enumerates private and Download collections before one exac
   assert.equal(requests.filter(({ url }) => url.pathname === Core.UNSAVE_PATH).length, 1);
   assert.equal(requests.filter(({ url }) => url.pathname === Core.FAVORITES_PATH).length, 2);
   assert.equal(requests.every(({ options }) => options.__unsaverCaptureSkipHook === true), true);
+});
+
+test("strict removal reports TikTok status 100001 even when legacy status_code is zero", async () => {
+  let posts = 0;
+  let favoritesCalls = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [{ collectionId: "7000000000000000001", total: "1" }],
+        hasMore: false
+      });
+    }
+    if (path === Core.COLLECTION_ITEMS_PATH) {
+      return jsonResponse(200, {
+        cursor: "0",
+        hasMore: false,
+        statusCode: 100001,
+        status_code: 0,
+        status_msg: ""
+      });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      favoritesCalls += 1;
+      return jsonResponse(200, { statusCode: 0, itemList: [], hasMore: false });
+    }
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, { statusCode: 0 });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({
+      fetchImpl,
+      context: CONTEXT,
+      confirm: true,
+      delayMs: 0,
+      getAttempts: 1,
+      retryDelayMs: 0
+    }),
+    (error) => error.code === "TIKTOK_STATUS" && error.apiStatus === "100001" &&
+      /100001/.test(error.message)
+  );
+  assert.equal(posts, 0);
+  assert.equal(favoritesCalls, 0);
 });
 
 test("strict removal stops before POST when pagination or expected envelope is incomplete", async () => {

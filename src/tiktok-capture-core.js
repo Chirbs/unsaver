@@ -45,6 +45,7 @@
   const DEFAULT_GET_ATTEMPTS = 4;
   const DEFAULT_RETRY_DELAY_MS = 500;
   const MAX_RETRY_DELAY_MS = 5000;
+  const COLLECTION_ITEM_PAGE_SIZE = 30;
 
   class CaptureError extends Error {
     constructor(message, code) {
@@ -315,6 +316,48 @@
     return "";
   }
 
+  function findTikTokMetadata(source) {
+    const result = { clientABVersions: "", webIdLastTime: "" };
+    const seen = new Set();
+    let visits = 0;
+    const validAbVersions = (value) => typeof value === "string" &&
+      value.length <= 2000 && /^\d+(?:,\d+)*$/.test(value);
+    const validWebId = (value) => {
+      if (typeof value === "string") return /^\d{1,30}$/.test(value) ? value : "";
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+      return "";
+    };
+
+    function visit(value, depth) {
+      if ((result.clientABVersions && result.webIdLastTime) || depth > 8 ||
+          visits > 5000 || !value || typeof value !== "object" || seen.has(value)) return;
+      visits += 1;
+      seen.add(value);
+      if (!Array.isArray(value)) {
+        for (const key of ["clientABVersions", "client_ab_versions"]) {
+          if (validAbVersions(value[key])) result.clientABVersions = value[key];
+        }
+        const ab = value.abTestVersion || value.ab_test_version;
+        const candidates = Array.isArray(ab) ? ab : [ab];
+        for (const candidate of candidates) {
+          if (isRecord(candidate) && validAbVersions(candidate.versionName)) {
+            result.clientABVersions = candidate.versionName;
+          } else if (validAbVersions(candidate)) {
+            result.clientABVersions = candidate;
+          }
+        }
+        for (const key of ["webIdCreatedTime", "webIdLastTime", "web_id_created_time"]) {
+          const webId = validWebId(value[key]);
+          if (webId) result.webIdLastTime = webId;
+        }
+      }
+      for (const child of Object.values(value)) visit(child, depth + 1);
+    }
+
+    visit(source, 0);
+    return result;
+  }
+
   function hydrationCandidates(source) {
     if (!source) return [];
     if (isRecord(source) && source.__DEFAULT_SCOPE__) return [source];
@@ -371,6 +414,7 @@
     const user = appUser.secUid ? appUser : (canUseDetail ? detailUser : {});
     const csrfToken = firstValue(app.csrfToken, app.csrf_token) ||
       readCookie("tt_csrf_token", cookieString) || readCookie("csrftoken", cookieString);
+    const metadata = findTikTokMetadata(data);
     return {
       secUid: typeof user.secUid === "string" ? user.secUid : "",
       uniqueId: typeof user.uniqueId === "string" ? user.uniqueId : "",
@@ -380,7 +424,9 @@
       region: typeof app.region === "string" ? app.region : "",
       language: typeof firstValue(app.language, app.app_language) === "string"
         ? firstValue(app.language, app.app_language)
-        : ""
+        : "",
+      clientABVersions: metadata.clientABVersions,
+      webIdLastTime: metadata.webIdLastTime
     };
   }
 
@@ -882,8 +928,13 @@
       (typeof document !== "undefined" && document.cookie ? document.cookie : "");
     const region = String(readCookie("store-country-code", cookieString) || settings.region || "US").toUpperCase();
     const language = settings.language || nav.language || "en-US";
+    const browserLanguage = settings.browserLanguage || nav.language || language;
     const platform = settings.platform || nav.platform || "MacIntel";
-    const os = /win/i.test(platform) ? "win" : (/android/i.test(platform) ? "android" : (/ios|iphone|ipad/i.test(platform) ? "ios" : "mac"));
+    const os = /win/i.test(platform) ? "windows" : (/android/i.test(platform) ? "android" : (/ios|iphone|ipad/i.test(platform) ? "ios" : "mac"));
+    const locationObject = typeof globalThis.location === "object" && globalThis.location
+      ? globalThis.location
+      : {};
+    const pageOrigin = /^https?:\/\//.test(locationObject.origin || "") ? locationObject.origin : ORIGIN;
     let timezone = settings.timezone || "";
     if (!timezone) {
       try {
@@ -895,24 +946,30 @@
     return {
       region,
       language,
+      browserLanguage,
       platform,
       os,
       timezone,
+      browserVersion: settings.browserVersion || nav.appVersion || nav.userAgent || "",
+      rootReferer: settings.rootReferer || `${pageOrigin}/`,
       verifyFp: settings.verifyFp || readCookie("s_v_web_id", cookieString),
+      clientABVersions: typeof settings.clientABVersions === "string" ? settings.clientABVersions : "",
+      webIdLastTime: settings.webIdLastTime || "",
+      userIsLogin: settings.userIsLogin === undefined ? Boolean(settings.secUid) : Boolean(settings.userIsLogin),
       screenWidth: String(settings.screenWidth || screen.width || 1920),
       screenHeight: String(settings.screenHeight || screen.height || 1080),
       now: typeof settings.now === "function" ? settings.now : Date.now
     };
   }
 
-  function baseParams(context, cursor) {
+  function baseParams(context, cursor, includeClientABVersions) {
     const browser = browserParameterContext(context);
     const params = new URLSearchParams({
-      WebIdLastTime: String(browser.now()),
+      WebIdLastTime: browser.webIdLastTime ? String(browser.webIdLastTime) : String(browser.now()),
       aid: "1988",
       app_language: browser.language,
       app_name: "tiktok_web",
-      browser_language: browser.language,
+      browser_language: browser.browserLanguage,
       browser_name: "Mozilla",
       browser_online: "true",
       browser_platform: browser.platform,
@@ -920,19 +977,29 @@
       cookie_enabled: "true",
       count: String(normalizePageSize(context.pageSize)),
       cursor: cursor || "0",
+      data_collection_enabled: "true",
       device_platform: "web_pc",
       focus_state: "true",
+      from_page: "user",
       history_len: "3",
       is_fullscreen: "false",
       is_page_visible: "true",
+      language: browser.language,
       os: browser.os,
       priority_region: browser.region,
       referer: "",
       region: browser.region,
+      root_referer: browser.rootReferer,
       screen_height: browser.screenHeight,
       screen_width: browser.screenWidth,
-      tz_name: browser.timezone
+      tz_name: browser.timezone,
+      user_is_login: browser.userIsLogin ? "true" : "false",
+      webcast_language: browser.language
     });
+    if (browser.browserVersion) params.set("browser_version", browser.browserVersion);
+    if (includeClientABVersions && browser.clientABVersions) {
+      params.set("clientABVersions", browser.clientABVersions);
+    }
     if (browser.verifyFp) params.set("verifyFp", browser.verifyFp);
     const deviceId = optionalExactId(context.deviceId);
     const odinId = optionalExactId(context.odinId);
@@ -942,29 +1009,32 @@
   }
 
   function buildListUrl(context, kind, cursor, collection) {
-    const params = baseParams(context, cursor);
+    const params = baseParams(context, cursor, kind !== "collections");
     let path;
     if (kind === "collections") {
       path = COLLECTIONS_PATH;
       params.set("secUid", validateSecUid(context.secUid));
+      params.set("appId", "1988");
       params.set("coverFormat", "2");
       params.set("needPinnedItemIds", "true");
       params.set("post_item_list_request_type", "0");
       params.set("publicOnly", "false");
-      params.set("from_page", "user");
     } else if (kind === "favorites") {
       path = FAVORITES_PATH;
       params.set("secUid", validateSecUid(context.secUid));
       params.set("coverFormat", "2");
       params.set("needPinnedItemIds", "true");
       params.set("post_item_list_request_type", "0");
-      params.set("from_page", "user");
     } else if (kind === "collectionItems") {
       const id = collectionId(collection);
       if (!id) throw new CaptureError("В ответе коллекций есть элемент без ID", "INVALID_COLLECTION");
       path = COLLECTION_ITEMS_PATH;
       params.set("collectionId", id);
       params.set("sourceType", "113");
+      params.set("count", String(Math.min(
+        normalizePageSize(context.pageSize),
+        COLLECTION_ITEM_PAGE_SIZE
+      )));
     } else {
       throw new CaptureError("Неизвестный тип TikTok-списка", "INVALID_LIST");
     }
@@ -979,21 +1049,26 @@
     if (strict && keys.length === 0) {
       throw new CaptureError("TikTok ответ не содержит expected statusCode", "MISSING_ENVELOPE");
     }
-    if (keys.length > 1) {
-      const values = keys.map((key) => String(payload[key]));
-      if (new Set(values).size !== 1) {
-        throw new CaptureError("TikTok вернул conflicting status fields", "AMBIGUOUS_RESPONSE");
+    const statuses = keys.map((key) => {
+      const raw = payload[key];
+      if ((typeof raw === "number" && (!Number.isSafeInteger(raw) || raw < 0)) || !/^\d+$/.test(String(raw))) {
+        throw new CaptureError("TikTok вернул некорректный статус", "INVALID_STATUS");
       }
+      return String(raw);
+    });
+    const nonzero = statuses.find((status) => status !== "0");
+    if (nonzero) {
+      const fields = keys.length > 1
+        ? ` (${keys.map((key, index) => `${key}=${statuses[index].slice(0, 30)}`).join(", ")})`
+        : "";
+      const error = new CaptureError(`TikTok вернул статус ${nonzero.slice(0, 30)}${fields}`, "TIKTOK_STATUS");
+      error.apiStatus = nonzero.slice(0, 30);
+      throw error;
     }
-    const raw = keys.length ? payload[keys[0]] : "";
-    if (raw === "") return "";
-    if ((typeof raw === "number" && (!Number.isSafeInteger(raw) || raw < 0)) || !/^\d+$/.test(String(raw))) {
-      throw new CaptureError("TikTok вернул некорректный статус", "INVALID_STATUS");
+    if (keys.length > 1 && new Set(statuses).size !== 1) {
+      throw new CaptureError("TikTok вернул conflicting status fields", "AMBIGUOUS_RESPONSE");
     }
-    const status = String(raw);
-    if (status !== "0") {
-      throw new CaptureError(`TikTok вернул статус ${status.slice(0, 30)}`, "TIKTOK_STATUS");
-    }
+    const status = statuses[0] || "";
     const errorValue = payload.errors;
     const hasErrors = Array.isArray(errorValue)
       ? errorValue.length > 0
