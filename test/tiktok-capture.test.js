@@ -623,14 +623,16 @@ test("strict removal enumerates private and Download collections before one exac
   assert.equal(requests.every(({ options }) => options.__unsaverCaptureSkipHook === true), true);
 });
 
-test("strict removal refuses deletion when the collection union has no verifiable total", async () => {
+test("best-effort removal proceeds when a collection has no verifiable total", async () => {
   const collected = "7712345678901234568";
   const outside = "7712345678901234567";
   let posts = 0;
+  let postedId = "";
   const fetchImpl = async (url) => {
     const path = new URL(url).pathname;
     if (path === Core.UNSAVE_PATH) {
       posts += 1;
+      postedId = new URL(url).searchParams.get("itemId");
       return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
     }
     if (path === Core.COLLECTIONS_PATH) {
@@ -652,14 +654,109 @@ test("strict removal refuses deletion when the collection union has no verifiabl
     }
     throw new Error(`unexpected ${path}`);
   };
+  const result = await Core.removeOutsideCollections({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    confirm: true,
+    delayMs: 0
+  });
+  assert.equal(result.unsaved, 1);
+  assert.equal(result.complete, false);
+  assert.ok(result.errors.some((error) => error.code === "INCOMPLETE_COLLECTION"));
+  assert.equal(posts, 1);
+  assert.equal(postedId, outside);
+});
+
+test("best-effort removal proceeds after a terminal collection count mismatch", async () => {
+  const first = "7712345678901234567";
+  const second = "7712345678901234568";
+  const outside = "7712345678901234569";
+  let posts = 0;
+  let postedId = "";
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      postedId = new URL(url).searchParams.get("itemId");
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [{ collectionId: "7000000000000000001", total: "3" }],
+        hasMore: false
+      });
+    }
+    if (path === Core.COLLECTION_ITEMS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: first }, { id: second }],
+        cursor: "3",
+        hasMore: false
+      });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: first }, { id: outside }],
+        hasMore: false
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const result = await Core.removeOutsideCollections({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    confirm: (enumeration) => {
+      assert.equal(enumeration.complete, false);
+      assert.deepEqual(enumeration.idsToUnsave, [outside]);
+      return true;
+    },
+    delayMs: 0
+  });
+  assert.equal(result.unsaved, 1);
+  assert.equal(result.complete, false);
+  assert.ok(result.errors.some((error) => error.code === "INCOMPLETE_COLLECTION" && /2 из 3/.test(error.message)));
+  assert.equal(posts, 1);
+  assert.equal(postedId, outside);
+});
+
+test("best-effort incomplete union still requires confirmation before POST", async () => {
+  const outside = "7712345678901234567";
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, { statusCode: 0 });
+    }
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [{ collectionId: "7000000000000000001", total: "2" }],
+        hasMore: false
+      });
+    }
+    if (path === Core.COLLECTION_ITEMS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: "7712345678901234568" }],
+        hasMore: false
+      });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: outside }], hasMore: false });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
   await assert.rejects(
     () => Core.removeOutsideCollections({
       fetchImpl,
-      context: { ...CONTEXT, csrfToken: "test-csrf" },
-      confirm: true,
+      context: CONTEXT,
+      confirm: false,
       delayMs: 0
     }),
-    (error) => error.code === "INCOMPLETE_COLLECTION"
+    (error) => error.code === "CONFIRMATION_REQUIRED"
   );
   assert.equal(posts, 0);
 });

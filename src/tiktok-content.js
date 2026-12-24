@@ -283,7 +283,7 @@
 
     const status = element(
       "p",
-      "Нажмите «Собрать списки» для capture или «Удалить всё (кроме коллекций)» для отдельной проверки с подтверждением.",
+      "Нажмите «Собрать списки» для capture или «Удалить всё (с риском для коллекций)» для best-effort удаления с подтверждением.",
       "unsaver-tiktok-status"
     );
     status.setAttribute("role", "status");
@@ -291,7 +291,7 @@
 
     const actions = element("div", undefined, "unsaver-tiktok-actions");
     const startButton = makeButton("Собрать списки", "unsaver-tiktok-primary");
-    const deleteButton = makeButton("Удалить всё (кроме коллекций)", "unsaver-tiktok-danger");
+    const deleteButton = makeButton("Удалить всё (с риском для коллекций)", "unsaver-tiktok-danger");
     const manualButton = makeButton("Ручная запись", "unsaver-tiktok-secondary");
     const downloadButton = makeButton("Скачать JSON", "unsaver-tiktok-secondary");
     const hideButton = makeButton("Скрыть", "unsaver-tiktok-secondary");
@@ -303,8 +303,8 @@
       "Откройте свой профиль TikTok, не чужой.",
       "Нажмите «Собрать списки» и подождите: расширение само проходит все страницы favorites и коллекций. Ручной скролл не нужен. Кнопка делает только GET-запросы и не удаляет посты.",
       "«Ручная запись» доступна только как запасной вариант при явной ошибке TikTok. Если automatic-сбор неполный, JSON останется с complete:false; не выдавайте его за полный.",
-      "Для удаления всех сохранённых постов вне collections нажмите «Удалить всё (кроме коллекций)». Сначала расширение заново прочитает все списки; ID, встречающиеся хотя бы в одной коллекции, будут исключены из списка удаления.",
-      "Любой неполный envelope, пагинация или неоднозначный ответ остановит удаление. Для ручного capture удаления можно нажать закладку одного тестового поста в TikTok во время «Ручная запись».",
+      "Для best-effort удаления нажмите «Удалить всё (с риском для коллекций)». Сначала расширение заново прочитает списки; известные ID из коллекций исключаются, но при неполном union другие видео могут быть удалены и пропасть из коллекций.",
+      "Неполный union коллекций не блокирует удаление после вашего подтверждения. Неоднозначный ответ на POST остановит операцию без повтора. Для ручного capture удаления можно нажать закладку одного тестового поста в TikTok во время «Ручная запись».",
       "Нажмите «Скачать JSON» и пришлите полученный файл. Cookie и токены в него не попадут."
     ]) {
       instructions.append(element("li", text));
@@ -312,7 +312,7 @@
 
     const note = element(
       "p",
-      "«Собрать списки» не вызывает /api/item/collect/ и ничего не удаляет. Отдельная кнопка удаления всегда требует подтверждения и полного union коллекций. Частичный JSON тоже можно прислать.",
+      "«Собрать списки» не вызывает /api/item/collect/ и ничего не удаляет. Кнопка best-effort удаления всегда требует подтверждения; при неполном union возможны потери видео в коллекциях, но сами коллекции не удаляются. Частичный JSON тоже можно прислать.",
       "unsaver-tiktok-note"
     );
 
@@ -426,7 +426,7 @@
     state.busy = true;
     state.controller = new AbortController();
     const controller = state.controller;
-    setStatus("Сначала проверяю все коллекции и избранное. POST будет отправлен только после вашего подтверждения.");
+    setStatus("Сначала проверяю коллекции и избранное. Best-effort POST будет отправлен только после вашего подтверждения и предупреждения о риске.");
     updateButtons();
 
     try {
@@ -455,21 +455,34 @@
         confirm: async (enumeration) => {
           if (state.controller !== controller) return false;
           const count = enumeration.idsToUnsave.length;
+          const incomplete = enumeration.complete !== true;
           return window.confirm(
-            `Полный union коллекций получен.\n\n` +
-            `Saved ID: ${enumeration.savedIds.length}; ID в коллекциях: ${enumeration.collectionUnionIds.length}; для удаления: ${count}.\n\n` +
-            "ID из коллекций могут дублироваться в общем списке сохранённых; они исключены из списка удаления. Будут удалены только сохранённые посты, отсутствующие во всех коллекциях, включая private и Download. Это изменит ваш аккаунт TikTok и не может быть отменено расширением.\n\n" +
-            "Если ответ TikTok будет неполным или неоднозначным, последующие удаления остановятся. Продолжить?"
+            (incomplete
+              ? "Списки получены неполными. Best-effort удаление продолжится только после вашего подтверждения.\n\n"
+              : "Полный union коллекций получен.\n\n") +
+            `Saved ID: ${enumeration.savedIds.length}; известных ID в коллекциях: ${enumeration.collectionUnionIds.length}; для удаления: ${count}.\n\n` +
+            "Известные ID из коллекций исключаются из списка удаления. " +
+            (incomplete
+              ? "Если union неполный, видео, отсутствующие в полученных данных, могут быть удалены и пропасть из коллекций. "
+              : "Будут удалены сохранённые посты, отсутствующие во всех коллекциях, включая private и Download. ") +
+            "Сами коллекции не удаляются. Это изменит ваш аккаунт TikTok и не может быть отменено расширением.\n\n" +
+            "Если ответ на POST будет неполным или неоднозначным, последующие удаления остановятся без повтора. Продолжить?"
           );
         }
       });
       if (state.controller !== controller) return;
       state.lastResult = result;
-      state.complete = true;
-      state.errors = [];
-      setStatus(result.unsaved === 0
-        ? "Полный сбор завершён; кандидатов для удаления нет. Ничего не удалено."
-        : `Готово: подтверждено удаление ${result.unsaved} публикаций. Остальные коллекционные посты не тронуты.`);
+      state.complete = result.complete === true;
+      state.errors = result.errors || [];
+      if (result.unsaved === 0) {
+        setStatus(result.complete === false
+          ? "Best-effort сбор завершён с неполными данными; кандидатов для удаления нет. Ничего не удалено."
+          : "Полный сбор завершён; кандидатов для удаления нет. Ничего не удалено.", result.complete === false);
+      } else if (result.complete === false) {
+        setStatus(`Готово best-effort: подтверждено удаление ${result.unsaved} публикаций. Из-за неполного union несколько видео могли пропасть из коллекций.`, true);
+      } else {
+        setStatus(`Готово: подтверждено удаление ${result.unsaved} публикаций. Известные коллекционные посты не тронуты.`);
+      }
     } catch (error) {
       if (state.controller !== controller) return;
       const code = error && error.code ? error.code : "CAPTURE_ERROR";
