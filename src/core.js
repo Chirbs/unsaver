@@ -14,12 +14,15 @@
   const BASE_URL = "https://www.instagram.com";
   const APP_ID = "936619743392459";
   const DEFAULT_DELAY_MS = 1500;
+  const DEFAULT_LIST_DELAY_MS = 50;
   const RATE_WINDOW_MS = 5 * 60 * 1000;
   const MAX_REQUESTS_PER_WINDOW = 180;
   const MAX_BACKOFF_MS = 5 * 60 * 1000;
-  const PAGE_SIZE = 50;
+  const PAGE_SIZE = 100;
+  const FALLBACK_PAGE_SIZE = 50;
   const MAX_PAGES = 1000;
   const MAX_KEEP_COUNT = 1000000;
+  const MAX_CONSECUTIVE_NOT_FOUND = 3;
 
   class CancelledError extends Error {
     constructor() {
@@ -40,6 +43,12 @@
     const number = Number(value);
     if (!Number.isFinite(number)) return DEFAULT_DELAY_MS;
     return Math.min(60000, Math.max(0, Math.round(number)));
+  }
+
+  function normalizeListDelay(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return DEFAULT_LIST_DELAY_MS;
+    return Math.min(1000, Math.max(0, Math.round(number)));
   }
 
   function normalizeCount(value) {
@@ -176,6 +185,8 @@
       this.fetchImpl = settings.fetchImpl || ((...args) => globalThis.fetch(...args));
       this.getCsrfToken = settings.getCsrfToken || (() => readCookie("csrftoken"));
       this.delayMs = normalizeDelay(settings.delayMs === undefined ? DEFAULT_DELAY_MS : settings.delayMs);
+      this.listDelayMs = normalizeListDelay(settings.listDelayMs === undefined ? DEFAULT_LIST_DELAY_MS : settings.listDelayMs);
+      this.diagnostics = settings.diagnostics || null;
       this.keepFirst = normalizeCount(settings.keepFirst === undefined ? 0 : settings.keepFirst);
       this.keepLast = normalizeCount(settings.keepLast === undefined ? 0 : settings.keepLast);
       this.windowMs = settings.windowMs || RATE_WINDOW_MS;
@@ -216,7 +227,8 @@
       this.throwIfCancelled();
     }
 
-    async pace() {
+    async pace(kind) {
+      const delayMs = kind === "list" ? this.listDelayMs : this.delayMs;
       while (true) {
         this.throwIfCancelled();
         const now = this.now();
@@ -229,7 +241,7 @@
         }
 
         if (this.lastRequestAt !== null) {
-          wait = Math.max(wait, this.delayMs - (now - this.lastRequestAt));
+          wait = Math.max(wait, delayMs - (now - this.lastRequestAt));
         }
 
         if (wait > 0) {
@@ -258,23 +270,55 @@
       const settings = options || {};
       const method = settings.method || "GET";
       const expectJson = settings.expectJson !== false;
+      const kind = settings.kind === "list" ? "list" : "unsave";
       let lastError = null;
 
       for (let attempt = 0; attempt < 4; attempt += 1) {
         this.throwIfCancelled();
-        await this.pace();
+        await this.pace(kind);
+
+        const url = BASE_URL + path;
+        const requestHeaders = this.headers(method);
+        const diagnostic = this.diagnostics
+          ? this.diagnostics.begin({
+              kind,
+              method,
+              url,
+              mediaId: settings.mediaId || "",
+              headerNames: Object.keys(requestHeaders)
+            })
+          : null;
 
         let response;
         try {
-          response = await this.fetchImpl(BASE_URL + path, {
+          response = await this.fetchImpl(url, {
             method,
             credentials: "include",
             cache: "no-store",
-            headers: this.headers(method),
+            headers: requestHeaders,
             body: method === "GET" ? undefined : (settings.body || "")
           });
         } catch (error) {
+          if (diagnostic) this.diagnostics.finish(diagnostic, { error });
           throw new UnsaverError(`Не удалось связаться с Instagram: ${error.message}`);
+        }
+
+        let text = "";
+        try {
+          text = await response.text();
+        } catch (error) {
+          if (diagnostic) this.diagnostics.finish(diagnostic, { error, status: response.status });
+          throw new UnsaverError(`Не удалось прочитать ответ Instagram: ${error.message}`, response.status);
+        }
+
+        if (diagnostic) {
+          this.diagnostics.finish(diagnostic, {
+            status: response.status,
+            contentType: response.headers && response.headers.get
+              ? response.headers.get("content-type") || ""
+              : "",
+            body: text
+          });
         }
 
         const status = response.status;
@@ -307,7 +351,6 @@
           throw new UnsaverError(message, status);
         }
 
-        const text = await response.text();
         if (!text) return {};
 
         let data;
@@ -337,16 +380,28 @@
       const seenIds = new Set();
       const seenCursors = new Set();
       let cursor = "";
+      let pageSize = PAGE_SIZE;
+      let page = 0;
 
-      for (let page = 0; page < MAX_PAGES; page += 1) {
+      while (page < MAX_PAGES) {
         this.throwIfCancelled();
-        const query = `page_size=${PAGE_SIZE}${cursor ? `&max_id=${encodeURIComponent(cursor)}` : ""}`;
-        const payload = await this.request(`/api/v1/feed/saved/posts/?${query}`, {
-          method: "GET",
-          expectJson: true
-        });
-        const parsed = parseSavedPage(payload);
+        const query = `page_size=${pageSize}${cursor ? `&max_id=${encodeURIComponent(cursor)}` : ""}`;
+        let payload;
+        try {
+          payload = await this.request(`/api/v1/feed/saved/posts/?${query}`, {
+            method: "GET",
+            expectJson: true,
+            kind: "list"
+          });
+        } catch (error) {
+          if ((error.status === 400 || error.status === 422) && pageSize > FALLBACK_PAGE_SIZE) {
+            pageSize = FALLBACK_PAGE_SIZE;
+            continue;
+          }
+          throw error;
+        }
 
+        const parsed = parseSavedPage(payload);
         for (const item of parsed.items) {
           const id = extractMediaId(item);
           if (id && !seenIds.has(id)) {
@@ -355,8 +410,9 @@
           }
         }
 
+        page += 1;
         if (onProgress) {
-          onProgress({ stage: "listing", page: page + 1, count: ids.length });
+          onProgress({ stage: "listing", page, count: ids.length });
         }
 
         if (!parsed.hasMore) return ids;
@@ -395,6 +451,7 @@
 
       let unsaved = 0;
       let skipped = 0;
+      let consecutiveNotFound = 0;
 
       for (let index = 0; index < idsToUnsave.length; index += 1) {
         this.throwIfCancelled();
@@ -414,13 +471,24 @@
           await this.request(`/api/v1/web/save/${encodeURIComponent(id)}/unsave/`, {
             method: "POST",
             body: "",
-            expectJson: false
+            expectJson: false,
+            kind: "unsave",
+            mediaId: id
           });
           unsaved += 1;
+          consecutiveNotFound = 0;
         } catch (error) {
-          // An item can disappear between listing and unsaving. Count that separately.
+          // An item can disappear between listing and unsaving. Count that separately,
+          // but stop a repeated 404 pattern instead of sending hundreds of bad requests.
           if (error.status === 404) {
             skipped += 1;
+            consecutiveNotFound += 1;
+            if (consecutiveNotFound >= MAX_CONSECUTIVE_NOT_FOUND) {
+              throw new UnsaverError(
+                "Instagram вернул HTTP 404 несколько раз подряд. Проверьте endpoint и media ID; сохраните диагностику JSON.",
+                404
+              );
+            }
           } else {
             throw error;
           }
@@ -439,7 +507,10 @@
       }
 
       if (idsToUnsave.length > 0 && unsaved === 0 && skipped === idsToUnsave.length) {
-        throw new UnsaverError("Instagram вернул HTTP 404 для всех выбранных публикаций. Проверьте, что API не изменился");
+        throw new UnsaverError(
+          "Instagram вернул HTTP 404 для всех выбранных публикаций. Проверьте API и сохраните диагностику JSON.",
+          404
+        );
       }
 
       return {
@@ -456,7 +527,10 @@
     APP_ID,
     BASE_URL,
     DEFAULT_DELAY_MS,
+    DEFAULT_LIST_DELAY_MS,
+    PAGE_SIZE,
     MAX_KEEP_COUNT,
+    MAX_CONSECUTIVE_NOT_FOUND,
     MAX_REQUESTS_PER_WINDOW,
     RATE_WINDOW_MS,
     CancelledError,
@@ -465,6 +539,7 @@
     extractMediaId,
     normalizeCount,
     normalizeDelay,
+    normalizeListDelay,
     parseRetryAfter,
     parseSavedPage,
     readCookie,

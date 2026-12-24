@@ -1,11 +1,11 @@
 {
   "name": "unsaver-for-instagram",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Open-source Chrome extension for removing saved Instagram posts with controlled request pacing.",
   "scripts": {
     "test": "node --test test/*.test.js",
-    "check": "node --check src/core.js && node --check src/content.js && node --check src/popup.js"
+    "check": "node --check src/diagnostics.js && node --check src/core.js && node --check src/content.js && node --check src/popup.js"
   },
   "license": "MIT"
 }

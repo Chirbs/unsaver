@@ -2,6 +2,7 @@
   "use strict";
 
   const Core = globalThis.InstagramUnsaverCore;
+  const Diagnostics = globalThis.InstagramUnsaverDiagnostics;
   if (!Core || globalThis.__unsaverContentLoaded) return;
   globalThis.__unsaverContentLoaded = true;
 
@@ -15,6 +16,8 @@
   let panelDismissed = false;
   let lastPath = location.pathname;
   let settingsReady = null;
+  let activeDiagnostics = null;
+  let lastDiagnosticsReport = null;
 
   function isSavedPostsPage() {
     return /^\/[^/]+\/saved(?:\/all-posts)?\/?$/.test(location.pathname);
@@ -85,6 +88,55 @@
     }
   }
 
+  function updateDiagnosticsButton() {
+    if (panel) panel.diagnosticsButton.disabled = !(activeDiagnostics || lastDiagnosticsReport);
+  }
+
+  function extensionVersion() {
+    try {
+      return globalThis.chrome && chrome.runtime && chrome.runtime.getManifest
+        ? chrome.runtime.getManifest().version
+        : "unknown";
+    } catch (_) {
+      return "unknown";
+    }
+  }
+
+  function exportDiagnostics() {
+    const base = activeDiagnostics ? activeDiagnostics.getReport() : lastDiagnosticsReport;
+    if (!base) {
+      setStatus("Сначала запустите операцию — тогда появится диагностика.", true);
+      return;
+    }
+
+    try {
+      const report = {
+        ...base,
+        extensionVersion: extensionVersion(),
+        exportedAt: new Date().toISOString(),
+        settings: {
+          delayMs,
+          listDelayMs: Core.DEFAULT_LIST_DELAY_MS,
+          keepFirst,
+          keepLast
+        }
+      };
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `unsaver-diagnostics-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+      link.style.display = "none";
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setStatus("Диагностика сохранена в JSON-файл.");
+    } catch (error) {
+      setStatus(`Не удалось сохранить диагностику: ${error.message}`, true);
+    }
+  }
+
   function removePanel() {
     if (panel && panel.host) panel.host.remove();
     panel = null;
@@ -135,7 +187,11 @@
     startButton.type = "button";
     const hideButton = makeElement("button", "Скрыть", "unsaver-secondary");
     hideButton.type = "button";
-    actions.append(startButton, hideButton);
+    const diagnosticsButton = makeElement("button", "Диагностика JSON", "unsaver-secondary");
+    diagnosticsButton.type = "button";
+    diagnosticsButton.disabled = true;
+    diagnosticsButton.title = "Скачать очищенный JSON-отчёт";
+    actions.append(startButton, diagnosticsButton, hideButton);
 
     const note = makeElement(
       "p",
@@ -154,9 +210,12 @@
       progress,
       startButton,
       hideButton,
+      diagnosticsButton,
       keepFirstInput: firstInput,
       keepLastInput: lastInput
     };
+
+    updateDiagnosticsButton();
 
     const savePanelSettings = () => {
       const settings = readPanelKeepSettings();
@@ -164,6 +223,8 @@
     };
     firstInput.addEventListener("change", savePanelSettings);
     lastInput.addEventListener("change", savePanelSettings);
+
+    diagnosticsButton.addEventListener("click", exportDiagnostics);
 
     startButton.addEventListener("click", async () => {
       if (running) {
@@ -189,11 +250,13 @@
 
       persistKeepSettings();
       let currentClient;
+      const runDiagnostics = Diagnostics ? new Diagnostics.DiagnosticsCollector() : null;
       try {
         currentClient = new Core.UnsaverClient({
           delayMs,
           keepFirst,
           keepLast,
+          diagnostics: runDiagnostics,
           getCsrfToken: () => Core.readCookie("csrftoken")
         });
       } catch (error) {
@@ -201,6 +264,9 @@
         return;
       }
 
+      activeDiagnostics = runDiagnostics;
+      lastDiagnosticsReport = null;
+      updateDiagnosticsButton();
       client = currentClient;
       running = true;
       startButton.textContent = "Отменить";
@@ -233,6 +299,7 @@
         }
         progress.textContent = `Всего: ${result.total}; для удаления: ${result.remove}; оставлено: ${result.kept}`;
       } catch (error) {
+        if (runDiagnostics) runDiagnostics.addError(error);
         if (client !== currentClient) return;
         if (error && error.name === "CancelledError") {
           setStatus("Остановлено. Уже выполненные удаления нельзя отменить этой кнопкой.");
@@ -250,6 +317,11 @@
             lastInput.disabled = false;
           }
         }
+        if (runDiagnostics) {
+          lastDiagnosticsReport = runDiagnostics.getReport();
+          if (activeDiagnostics === runDiagnostics) activeDiagnostics = null;
+        }
+        updateDiagnosticsButton();
       }
     });
 
