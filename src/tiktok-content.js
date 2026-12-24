@@ -252,35 +252,40 @@
   function installFetchHook() {
     if (typeof window.fetch !== "function" || window.fetch.__unsaverTikTokCaptureHook) return;
     const original = window.fetch;
-    const wrapped = async function (input, init) {
+    const wrapped = function (input, init) {
       const url = requestUrl(input, init);
       const method = requestMethod(input, init);
       const relevant = recorder.enabled && recorder.captureHostRequests !== false &&
         Core.isRelevantUrl(url) && !(init && init.__unsaverCaptureSkipHook);
-      let capturedRequestBody = "";
-      if (relevant) {
+      if (!relevant) {
+        // Automatic capture and removal already record their own responses.
+        // Return the page/SDK fetch and its Promise unchanged in that case;
+        // an extra async wrapper can interfere with TikTok's signer.
+        return original.apply(this, arguments);
+      }
+
+      const receiver = this;
+      const args = arguments;
+      return (async () => {
+        let capturedRequestBody = "";
         try {
           capturedRequestBody = await captureRequestBody(input, init);
         } catch (_) {
           // Request metadata is optional; never block the original fetch.
         }
-      }
 
-      let response;
-      try {
-        response = await original.apply(this, arguments);
-      } catch (error) {
-        if (relevant) {
+        let response;
+        try {
+          response = await original.apply(receiver, args);
+        } catch (error) {
           try {
             recordResponse(url, method, null, "", requestHeaders(input, init), capturedRequestBody, true);
           } catch (_) {
             // Preserve the original network error.
           }
+          throw error;
         }
-        throw error;
-      }
 
-      if (relevant) {
         try {
           let body = "";
           let bodyOmitted = false;
@@ -303,8 +308,8 @@
         } catch (_) {
           // Capture is best-effort and must never replace a successful response.
         }
-      }
-      return response;
+        return response;
+      })();
     };
     wrapped.__unsaverTikTokCaptureHook = true;
     try {
@@ -586,7 +591,10 @@
 
     try {
       const result = await Core.collectLists({
-        fetchImpl: window.fetch.bind(window),
+        // Resolve fetch for every request. TikTok may install its signing
+        // wrapper after this panel starts; binding the old function would
+        // bypass that wrapper and send an unsigned API request.
+        fetchImpl: (...args) => window.fetch(...args),
         document,
         location,
         signal: controller.signal,
@@ -662,7 +670,9 @@
     try {
       const remove = deleteAll ? Core.removeAllFavorites : Core.removeOutsideCollections;
       const result = await remove({
-        fetchImpl: window.fetch.bind(window),
+        // Do not capture the pre-SDK fetch function here. The page can install
+        // its request signer while enumeration or confirmation is in progress.
+        fetchImpl: (...args) => window.fetch(...args),
         bestEffort: true,
         document,
         location,
