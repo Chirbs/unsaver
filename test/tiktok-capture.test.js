@@ -243,6 +243,118 @@ test("automatic capture walks every collection and every favorites page without 
   assert.ok(requests.some(({ url }) => url.pathname === Core.COLLECTION_ITEMS_PATH && url.searchParams.get("collectionId") === secondCollection));
 });
 
+test("TikTok list URLs use browser parameters without inventing signatures", () => {
+  const context = {
+    ...CONTEXT,
+    region: "de",
+    language: "de-DE",
+    verifyFp: "test-fingerprint",
+    platform: "Win32",
+    screenWidth: 1440,
+    screenHeight: 900,
+    timezone: "Europe/Berlin",
+    now: () => 123456
+  };
+  const favorites = new URL(Core.buildListUrl(context, "favorites", "0"));
+  assert.equal(favorites.searchParams.get("WebIdLastTime"), "123456");
+  assert.equal(favorites.searchParams.get("region"), "DE");
+  assert.equal(favorites.searchParams.get("priority_region"), "DE");
+  assert.equal(favorites.searchParams.get("app_language"), "de-DE");
+  assert.equal(favorites.searchParams.get("browser_platform"), "Win32");
+  assert.equal(favorites.searchParams.get("os"), "win");
+  assert.equal(favorites.searchParams.get("screen_width"), "1440");
+  assert.equal(favorites.searchParams.get("screen_height"), "900");
+  assert.equal(favorites.searchParams.get("tz_name"), "Europe/Berlin");
+  assert.equal(favorites.searchParams.get("verifyFp"), "test-fingerprint");
+  assert.equal(favorites.searchParams.get("post_item_list_request_type"), "0");
+  assert.equal(favorites.searchParams.has("X-Bogus"), false);
+  assert.equal(favorites.searchParams.has("msToken"), false);
+
+  const collections = new URL(Core.buildListUrl(context, "collections", "0"));
+  assert.equal(collections.searchParams.get("publicOnly"), "false");
+  assert.equal(collections.searchParams.get("post_item_list_request_type"), "0");
+  const collectionItems = new URL(Core.buildListUrl(
+    context,
+    "collectionItems",
+    "0",
+    { collectionId: "7000000000000000001" }
+  ));
+  assert.equal(collectionItems.searchParams.get("sourceType"), "113");
+  assert.equal(collectionItems.searchParams.has("needPinnedItemIds"), false);
+  assert.equal(collectionItems.searchParams.has("post_item_list_request_type"), false);
+
+  const cookieUrl = new URL(Core.buildListUrl({
+    ...context,
+    verifyFp: "",
+    cookieString: "store-country-code=fr; s_v_web_id=cookie-fingerprint"
+  }, "favorites", "0"));
+  assert.equal(cookieUrl.searchParams.get("region"), "FR");
+  assert.equal(cookieUrl.searchParams.get("verifyFp"), "cookie-fingerprint");
+});
+
+test("TikTok GET retries transient empty and throttled responses but records only the final response", async () => {
+  let favoritesCalls = 0;
+  const recorded = [];
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      favoritesCalls += 1;
+      if (favoritesCalls === 1) return jsonResponse(200, "");
+      if (favoritesCalls === 2) return jsonResponse(429, { message: "slow down" });
+      return jsonResponse(200, { statusCode: 0, itemList: [], hasMore: false });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const result = await Core.collectLists({
+    fetchImpl,
+    context: CONTEXT,
+    getAttempts: 3,
+    retryDelayMs: 0,
+    sleepImpl: async () => {},
+    onResponse: (entry) => recorded.push(entry)
+  });
+  assert.equal(result.complete, true);
+  assert.equal(favoritesCalls, 3);
+  assert.equal(recorded.filter((entry) => new URL(entry.url).pathname === Core.FAVORITES_PATH).length, 1);
+});
+
+test("strict TikTok removal exhausts bounded GET retries without sending POST", async () => {
+  let favoritesCalls = 0;
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      favoritesCalls += 1;
+      return jsonResponse(200, "");
+    }
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, { statusCode: 0 });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({
+      fetchImpl,
+      context: CONTEXT,
+      confirm: true,
+      delayMs: 0,
+      getAttempts: 2,
+      retryDelayMs: 0,
+      sleepImpl: async () => {}
+    }),
+    (error) => error.code === "EMPTY_RESPONSE"
+  );
+  assert.equal(favoritesCalls, 2);
+  assert.equal(posts, 0);
+});
+
 test("automatic capture reports an incomplete collection instead of claiming full coverage", async () => {
   const fetchImpl = async (url) => {
     const parsed = new URL(url);
