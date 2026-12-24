@@ -173,18 +173,20 @@ test("parseSavedPage accepts a plain array response", () => {
   assert.equal(parsed.hasMore, false);
 });
 
-test("selectIdsToUnsave keeps independently selectable first and last ranges", () => {
+test("selectIdsToUnsave maps first/last added ranges onto newest-first API order", () => {
   const ids = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
   assert.deepEqual(Core.selectIdsToUnsave(ids, 0, 0), ids);
-  assert.deepEqual(Core.selectIdsToUnsave(ids, 2, 0), ["3", "4", "5", "6", "7", "8", "9", "10"]);
-  assert.deepEqual(Core.selectIdsToUnsave(ids, 0, 2), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+  // keepFirst keeps the oldest saves: the suffix of newest-first API order.
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 2, 0), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+  // keepLast keeps the newest saves: the prefix of newest-first API order.
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 0, 2), ["3", "4", "5", "6", "7", "8", "9", "10"]);
   assert.deepEqual(Core.selectIdsToUnsave(ids, 2, 2), ["3", "4", "5", "6", "7", "8"]);
   assert.deepEqual(Core.selectIdsToUnsave(ids, 8, 8), []);
   assert.deepEqual(Core.selectIdsToUnsave(ids, 20, 20), []);
   assert.deepEqual(Core.selectIdsToUnsave([], 0, 0), []);
 });
 
-test("run lists every page and unsaves each unique media id", async () => {
+test("run lists every page and preserves newest-first API order", async () => {
   const requests = [];
   const client = clientWithFetch(async (url, options) => {
     requests.push({ url, options });
@@ -217,7 +219,7 @@ test("run lists every page and unsaves each unique media id", async () => {
   assert.equal(requests[2].options.credentials, "include");
 });
 
-test("run unsaves only the middle when first and last items are kept", async () => {
+test("run unsaves only the middle in API order when first and last items are kept", async () => {
   const unsavedIds = [];
   const client = clientWithFetch(async (url, options) => {
     if (url.includes("/api/v1/feed/saved/posts/")) {
@@ -233,6 +235,47 @@ test("run unsaves only the middle when first and last items are kept", async () 
   const result = await client.run();
   assert.deepEqual(unsavedIds, ["2", "3", "4"]);
   assert.deepEqual(result, { total: 5, remove: 3, kept: 2, unsaved: 3, skipped: 0 });
+});
+
+test("run keeps the oldest first-added range instead of the newest API prefix", async () => {
+  const unsavedIds = [];
+  const client = clientWithFetch(async (url, options) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, {
+        // Newest saved first: 1, 2, 3, 4, 5 (oldest).
+        items: [1, 2, 3, 4, 5].map((id) => ({ media: { pk: id } })),
+        more_available: false
+      });
+    }
+    unsavedIds.push(mediaIdFromRequest(options));
+    return jsonResponse(200, { status: "ok" });
+  }, { keepFirst: 1, keepLast: 0 });
+
+  const result = await client.run();
+  assert.deepEqual(unsavedIds, ["1", "2", "3", "4"]);
+  assert.deepEqual(result, { total: 5, remove: 4, kept: 1, unsaved: 4, skipped: 0 });
+});
+
+test("run reports confirmed and remaining counts when a later unsave fails", async () => {
+  let posts = 0;
+  const client = clientWithFetch(async (url, options) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, {
+        items: [1, 2, 3].map((id) => ({ media: { pk: id } })),
+        more_available: false
+      });
+    }
+    posts += 1;
+    if (posts === 1) return jsonResponse(200, { status: "ok" });
+    return jsonResponse(500, { message: "stop" });
+  });
+
+  await assert.rejects(
+    () => client.run(),
+    (error) => error.unsaved === 1 && error.skipped === 0 &&
+      error.notConfirmed === 2 && error.total === 3 && error.kept === 0
+  );
+  assert.equal(posts, 2);
 });
 
 test("run stops after three consecutive 404 responses", async () => {
@@ -406,7 +449,7 @@ test("normalizeCount accepts zero and bounds saved settings", () => {
   assert.equal(Core.normalizeCount(100000000), Core.MAX_KEEP_COUNT);
 });
 
-test("quick mode removes only five recent IDs without loading remaining pages", async () => {
+test("quick mode removes only five recent IDs in API order without loading remaining pages", async () => {
   const requests = [];
   const client = clientWithFetch(async (url, options) => {
     requests.push({ url, options });

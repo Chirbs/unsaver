@@ -3,13 +3,14 @@
 
   const Core = globalThis.InstagramUnsaverCore;
   const delayInput = document.getElementById("delay");
+  const fastModeInput = document.getElementById("fast-mode");
   const keepFirstInput = document.getElementById("keep-first");
   const keepLastInput = document.getElementById("keep-last");
   const removeLastInput = document.getElementById("remove-last");
   const saveButton = document.getElementById("save");
   const status = document.getElementById("settings-status");
 
-  if (!Core || !delayInput || !keepFirstInput || !keepLastInput || !removeLastInput || !saveButton || !status) return;
+  if (!Core || !delayInput || !fastModeInput || !keepFirstInput || !keepLastInput || !removeLastInput || !saveButton || !status) return;
 
   function showStatus(message, isError) {
     status.textContent = message;
@@ -34,16 +35,26 @@
   }
 
   function readSettings() {
+    const fastMode = fastModeInput.checked;
     const settings = {
-      delayMs: readDelay(),
-      keepFirst: readCount(keepFirstInput, "Первые"),
-      keepLast: readCount(keepLastInput, "Последние"),
-      removeLast: readCount(removeLastInput, "Быстрый тест")
+      delayMs: fastMode ? Core.FAST_DELAY_MS : readDelay(),
+      keepFirst: readCount(keepFirstInput, "Первые добавленные"),
+      keepLast: readCount(keepLastInput, "Последние добавленные"),
+      removeLast: readCount(removeLastInput, "Быстрый тест"),
+      fastMode,
+      listDelayMs: fastMode ? Core.FAST_LIST_DELAY_MS : Core.DEFAULT_LIST_DELAY_MS
     };
     if (settings.removeLast > 0 && (settings.keepFirst > 0 || settings.keepLast > 0)) {
-      throw new Error("Для быстрого теста установите «Первые» и «Последние» в 0");
+      throw new Error("Для быстрого теста установите оба диапазона «Первые добавленные» и «Последние добавленные» в 0");
     }
     return settings;
+  }
+
+  function syncFastMode() {
+    const fast = fastModeInput.checked;
+    delayInput.disabled = fast;
+    if (fast) delayInput.value = String(Core.FAST_DELAY_MS);
+    else if (delayInput.value === String(Core.FAST_DELAY_MS)) delayInput.value = String(Core.DEFAULT_DELAY_MS);
   }
 
   async function load() {
@@ -52,12 +63,17 @@
         delayMs: Core.DEFAULT_DELAY_MS,
         keepFirst: 0,
         keepLast: 0,
-        removeLast: 0
+        removeLast: 0,
+        fastMode: false
       });
-      delayInput.value = String(Core.normalizeDelay(stored.delayMs));
+      fastModeInput.checked = stored.fastMode === true;
+      delayInput.value = String(fastModeInput.checked
+        ? Core.FAST_DELAY_MS
+        : Core.normalizeDelay(stored.delayMs));
       keepFirstInput.value = String(Core.normalizeCount(stored.keepFirst));
       keepLastInput.value = String(Core.normalizeCount(stored.keepLast));
       removeLastInput.value = String(Core.normalizeCount(stored.removeLast));
+      syncFastMode();
     } catch (_) {
       showStatus("Не удалось прочитать настройки", true);
     }
@@ -69,10 +85,14 @@
       saveButton.disabled = true;
       await chrome.storage.local.set(settings);
       delayInput.value = String(settings.delayMs);
+      fastModeInput.checked = settings.fastMode;
       keepFirstInput.value = String(settings.keepFirst);
       keepLastInput.value = String(settings.keepLast);
       removeLastInput.value = String(settings.removeLast);
-      showStatus("Сохранено. Откройте или обновите вкладку Instagram.");
+      syncFastMode();
+      showStatus(settings.fastMode
+        ? "Сохранено. Быстрый режим включён: 250 мс, лимит 600 запросов/5 минут. Откройте или обновите вкладку Instagram."
+        : "Сохранено. Откройте или обновите вкладку Instagram.");
     } catch (error) {
       showStatus(error.message || "Не удалось сохранить настройки", true);
     } finally {
@@ -80,6 +100,7 @@
     }
   });
 
+  fastModeInput.addEventListener("change", syncFastMode);
   for (const input of [delayInput, keepFirstInput, keepLastInput, removeLastInput]) {
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter") saveButton.click();

@@ -53,6 +53,35 @@ legend {
   font: inherit;
 }
 
+.number-input:disabled {
+  opacity: 0.55;
+}
+
+.checkbox-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.checkbox-label input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+
+.fast-field {
+  padding: 10px;
+  border: 1px solid #efefef;
+  border-radius: 9px;
+  background: #fafafa;
+}
+
+.fast-field .hint {
+  margin-bottom: 0;
+}
+
 .keep-settings {
   margin: 0 0 10px;
   padding: 12px;
