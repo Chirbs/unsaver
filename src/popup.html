@@ -27,6 +27,11 @@
           <input id="keep-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
         </div>
       </fieldset>
+      <div class="field quick-field">
+        <label for="remove-last">Быстрый тест: удалить только последние</label>
+        <input id="remove-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
+        <p class="hint">0 — обычный режим. 5 — только до 5 последних сохранённых (первые 5 в выдаче Instagram), без остальных страниц. Для быстрого теста «Первые» и «Последние» должны быть 0.</p>
+      </div>
       <p class="hint">0 — не оставлять. Порядок — как в списке Instagram. Например, «оставить первые 10» означает: первые = 10, последние = 0.</p>
       <p id="settings-status" class="settings-status" role="status" aria-live="polite"></p>
       <button id="save" class="save-button" type="button">Сохранить настройки</button>

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Unsaver for Instagram",
-  "version": "1.2.0",
-  "description": "Удаляет сохранённые публикации Instagram с паузой и возможностью оставить первые и последние публикации.",
+  "version": "1.3.0",
+  "description": "Удаляет сохранённые публикации Instagram с паузой, диапазонами и быстрым тестом последних публикаций.",
   "permissions": [
     "storage"
   ],
