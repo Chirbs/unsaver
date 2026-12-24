@@ -446,6 +446,55 @@ test("TikTok list URLs use browser parameters without inventing signatures", () 
   assert.equal(cookieUrl.searchParams.get("verifyFp"), "cookie-fingerprint");
 });
 
+test("TikTok unsave URL preserves the page browser envelope without list-only fields", () => {
+  const context = {
+    ...CONTEXT,
+    region: "de",
+    language: "de-DE",
+    platform: "Win32",
+    browserVersion: "5.0 (Windows)",
+    rootReferer: "https://www.tiktok.com/",
+    clientABVersions: "123,456",
+    screenWidth: 1440,
+    screenHeight: 900,
+    timezone: "Europe/Berlin",
+    verifyFp: "list-only-fingerprint",
+    now: () => 123456
+  };
+  const url = new URL(Core.buildUnsaveUrl(context, "7712345678901234567"));
+  assert.equal(url.pathname, Core.UNSAVE_PATH);
+  assert.equal(url.searchParams.get("action"), "2");
+  assert.equal(url.searchParams.get("itemId"), "7712345678901234567");
+  assert.equal(url.searchParams.get("secUid"), "test-sec-uid");
+  assert.equal(url.searchParams.get("WebIdLastTime"), "123456");
+  assert.equal(url.searchParams.get("region"), "DE");
+  assert.equal(url.searchParams.get("priority_region"), "DE");
+  assert.equal(url.searchParams.get("app_language"), "de-DE");
+  assert.equal(url.searchParams.get("browser_platform"), "Win32");
+  assert.equal(url.searchParams.get("browser_version"), "5.0 (Windows)");
+  assert.equal(url.searchParams.get("os"), "windows");
+  assert.equal(url.searchParams.get("data_collection_enabled"), "true");
+  assert.equal(url.searchParams.get("from_page"), "user");
+  assert.equal(url.searchParams.get("root_referer"), "https://www.tiktok.com/");
+  assert.equal(url.searchParams.get("device_id"), CONTEXT.deviceId);
+  assert.equal(url.searchParams.get("odinId"), CONTEXT.odinId);
+  for (const key of ["count", "cursor", "verifyFp", "clientABVersions", "X-Bogus", "X-Gnarly", "X-Dynosaur", "msToken"]) {
+    assert.equal(url.searchParams.has(key), false, key);
+  }
+  const keys = Array.from(url.searchParams.keys());
+  assert.deepEqual(keys, [...keys].sort());
+  assert.deepEqual(keys.slice(0, 4), ["WebIdLastTime", "action", "aid", "app_language"]);
+  assert.ok(keys.indexOf("itemId") < keys.indexOf("odinId"));
+  assert.ok(keys.indexOf("odinId") < keys.indexOf("os"));
+  assert.ok(keys.indexOf("screen_width") < keys.indexOf("secUid"));
+});
+
+test("TikTok list URLs use the same canonical neutral-key ordering", () => {
+  const url = new URL(Core.buildListUrl(CONTEXT, "favorites", "0"));
+  const keys = Array.from(url.searchParams.keys());
+  assert.deepEqual(keys, [...keys].sort());
+});
+
 test("TikTok GET retries transient empty and throttled responses but records only the final response", async () => {
   let favoritesCalls = 0;
   const recorded = [];
@@ -621,7 +670,18 @@ test("strict removal enumerates private and Download collections before one exac
   assert.equal(result.remaining, 0);
   assert.equal(requests.filter(({ url }) => url.pathname === Core.UNSAVE_PATH).length, 1);
   assert.equal(requests.filter(({ url }) => url.pathname === Core.FAVORITES_PATH).length, 2);
-  assert.equal(requests.every(({ options }) => options.__unsaverCaptureSkipHook === true), true);
+  assert.equal(requests.filter(({ url }) => url.pathname !== Core.UNSAVE_PATH)
+    .every(({ options }) => options.__unsaverCaptureSkipHook === true), true);
+  const post = requests.find(({ url }) => url.pathname === Core.UNSAVE_PATH);
+  assert.equal(post.options.__unsaverCaptureSkipHook, undefined);
+  assert.equal(post.options.credentials, "same-origin");
+  assert.equal(post.options.cache, undefined);
+  assert.equal(post.options.headers.accept, "*/*");
+  assert.equal(post.url.searchParams.get("region"), "US");
+  assert.equal(post.url.searchParams.has("WebIdLastTime"), true);
+  assert.equal(post.url.searchParams.has("count"), false);
+  assert.equal(post.url.searchParams.has("cursor"), false);
+  assert.equal(post.url.searchParams.has("verifyFp"), false);
 });
 
 test("best-effort removal proceeds when a collection has no verifiable total", async () => {

@@ -1069,6 +1069,15 @@
     return params;
   }
 
+  function finalizeRequestUrl(url) {
+    // The captured TikTok page requests use URLSearchParams' lexicographic
+    // ordering for neutral keys. Keep that ordering before the page signer
+    // appends its own fields; changing the query string can change the input
+    // to a signature even when every parameter value is identical.
+    url.searchParams.sort();
+    return url.toString();
+  }
+
   function buildListUrl(context, kind, cursor, collection) {
     const params = baseParams(context, cursor, kind !== "collections");
     let path;
@@ -1101,7 +1110,7 @@
     }
     const url = new URL(path, ORIGIN);
     url.search = params.toString();
-    return url.toString();
+    return finalizeRequestUrl(url);
   }
 
   function responseStatus(payload, strict) {
@@ -1768,21 +1777,29 @@
     const id = exactId(value);
     if (!id) throw new CaptureError("Не найден точный item ID для удаления", "INVALID_ITEM");
     if (!context) throw new CaptureError("Не найден secUid текущего аккаунта", "NO_ACCOUNT");
-    const params = new URLSearchParams({
-      aid: "1988",
-      // The recorded TikTok request and the page prototype both use action=2.
-      // Do not substitute an older README's action=0 without a new capture.
-      action: "2",
-      itemId: id,
-      secUid: validateSecUid(context.secUid)
-    });
-    const deviceId = optionalExactId(context.deviceId);
-    const odinId = optionalExactId(context.odinId);
-    if (deviceId) params.set("device_id", deviceId);
-    if (odinId) params.set("odinId", odinId);
+
+    // The successful page-request capture contains the same browser metadata
+    // as list requests, but no list pagination or verifyFp. Sending only the
+    // four IDs makes the request look different to TikTok's page signer and
+    // can produce a non-confirmation even when the item is still saved.
+    const browserParams = baseParams(context, "0", false);
+    browserParams.delete("count");
+    browserParams.delete("cursor");
+    browserParams.delete("verifyFp");
+    const params = new URLSearchParams();
+    const webIdLastTime = browserParams.get("WebIdLastTime");
+    if (webIdLastTime) params.set("WebIdLastTime", webIdLastTime);
+    // The recorded TikTok request and the page prototype both use action=2.
+    // Do not substitute an older README's action=0 without a new capture.
+    params.set("action", "2");
+    for (const [key, val] of browserParams) {
+      if (key !== "WebIdLastTime") params.append(key, val);
+    }
+    params.set("itemId", id);
+    params.set("secUid", validateSecUid(context.secUid));
     const url = new URL(UNSAVE_PATH, ORIGIN);
     url.search = params.toString();
-    return url.toString();
+    return finalizeRequestUrl(url);
   }
 
   function validateUnsaveResponse(payload, headers) {
@@ -1813,22 +1830,24 @@
   async function postUnsave(fetchImpl, context, id, options) {
     const settings = options || {};
     const url = buildUnsaveUrl(context, id);
+    // Match the page's own collect request. In particular, do not add a
+    // non-standard fetch-init marker here: TikTok's SDK may inspect the init
+    // object while deciding whether and how to sign the request.
     const headers = {
-      accept: "application/json, text/plain, */*",
+      accept: "*/*",
       "content-type": "application/x-www-form-urlencoded"
     };
     if (typeof context.csrfToken === "string" && context.csrfToken) headers["tt-csrf-token"] = context.csrfToken;
+    const request = {
+      method: "POST",
+      credentials: "same-origin",
+      headers,
+      body: ""
+    };
+    if (settings.signal) request.signal = settings.signal;
     let response;
     try {
-      response = await fetchImpl(url, {
-        method: "POST",
-        credentials: "include",
-        cache: "no-store",
-        signal: settings.signal,
-        headers,
-        body: "",
-        __unsaverCaptureSkipHook: true
-      });
+      response = await fetchImpl(url, request);
     } catch (_) {
       if (settings.signal && settings.signal.aborted) {
         throw new CaptureError("Удаление отменено", "CANCELLED");
