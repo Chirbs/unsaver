@@ -761,6 +761,64 @@ test("best-effort incomplete union still requires confirmation before POST", asy
   assert.equal(posts, 0);
 });
 
+test("best-effort keeps partial collection IDs when a later page has no list", async () => {
+  const collected = "7712345678901234568";
+  const outside = "7712345678901234567";
+  const posted = [];
+  let collectionPages = 0;
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    const path = parsed.pathname;
+    if (path === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [{ collectionId: "7000000000000000001", total: "2" }],
+        hasMore: false
+      });
+    }
+    if (path === Core.COLLECTION_ITEMS_PATH) {
+      collectionPages += 1;
+      if (collectionPages === 1) {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: [{ id: collected }],
+          cursor: "30",
+          hasMore: true
+        });
+      }
+      // This is the shape in the supplied capture: pagination continues, but
+      // the expected item list envelope is absent.
+      return jsonResponse(200, { statusCode: 0, cursor: "60", hasMore: true });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: outside }, { id: collected }],
+        hasMore: false
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const result = await Core.removeOutsideCollections({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    confirm: (enumeration) => {
+      assert.deepEqual(enumeration.collectionUnionIds, [collected]);
+      assert.deepEqual(enumeration.idsToUnsave, [outside]);
+      return true;
+    },
+    delayMs: 0
+  });
+  assert.equal(result.unsaved, 1);
+  assert.equal(result.complete, false);
+  assert.ok(result.errors.some((error) => error.code === "MISSING_ENVELOPE"));
+  assert.deepEqual(posted, [outside]);
+});
+
 test("strict removal reports TikTok status 100001 even when legacy status_code is zero", async () => {
   let posts = 0;
   let favoritesCalls = 0;
