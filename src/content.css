@@ -1,0 +1,161 @@
+#unsaver-panel {
+  all: initial;
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483647;
+  display: block;
+  width: min(340px, calc(100vw - 32px));
+  color: #262626;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+#unsaver-panel *,
+#unsaver-panel *::before,
+#unsaver-panel *::after {
+  box-sizing: border-box;
+}
+
+#unsaver-panel .unsaver-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid #dbdbdb;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.22);
+}
+
+#unsaver-panel .unsaver-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#unsaver-panel .unsaver-title {
+  color: #262626;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+#unsaver-panel .unsaver-subtitle {
+  color: #8e8e8e;
+  font-size: 12px;
+}
+
+#unsaver-panel .unsaver-keep-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid #efefef;
+  border-radius: 9px;
+  background: #fafafa;
+}
+
+#unsaver-panel .unsaver-keep-title {
+  color: #262626;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+#unsaver-panel .unsaver-count-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#unsaver-panel .unsaver-count-label {
+  color: #525252;
+  font-size: 12px;
+}
+
+#unsaver-panel .unsaver-count-input {
+  appearance: none;
+  width: 76px;
+  min-height: 30px;
+  padding: 4px 7px;
+  border: 1px solid #dbdbdb;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #262626;
+  font: inherit;
+  font-size: 12px;
+  text-align: right;
+}
+
+#unsaver-panel .unsaver-count-input:disabled {
+  opacity: 0.55;
+}
+
+#unsaver-panel .unsaver-status {
+  margin: 0;
+  color: #262626;
+  overflow-wrap: anywhere;
+}
+
+#unsaver-panel .unsaver-status-error {
+  color: #c13584;
+}
+
+#unsaver-panel .unsaver-progress {
+  margin: 0;
+  color: #737373;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+#unsaver-panel .unsaver-progress[hidden] {
+  display: none;
+}
+
+#unsaver-panel .unsaver-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#unsaver-panel button {
+  appearance: none;
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+}
+
+#unsaver-panel button:disabled {
+  cursor: wait;
+  opacity: 0.55;
+}
+
+#unsaver-panel .unsaver-primary {
+  background: #ed4956;
+  color: #ffffff;
+}
+
+#unsaver-panel .unsaver-secondary {
+  background: #efefef;
+  color: #262626;
+}
+
+#unsaver-panel .unsaver-note {
+  margin: 0;
+  color: #8e8e8e;
+  font-size: 11px;
+}
+
+@media (max-width: 480px) {
+  #unsaver-panel {
+    right: 8px;
+    bottom: 8px;
+    width: calc(100vw - 16px);
+  }
+}
