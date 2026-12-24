@@ -16,11 +16,14 @@
   const MAX_PREVIEW_LENGTH = 500;
 
   function sanitizeText(value) {
-    const secretName = "(?:sessionid|csrftoken|authorization|password|access_token|refresh_token|id_token|token)";
+    const secretName = "(?:sessionid|csrftoken|authorization|password|access_token|refresh_token|id_token|token|fb_dtsg|lsd|jazoest|actor_id|actorID|media_id|mediaId|doc_id|av|__user)";
     return String(value === undefined || value === null ? "" : value)
       .replace(/(\/save\/)[^/\s]+(\/unsave\/)/gi, "$1__redacted__$2")
       .replace(new RegExp(`("${secretName}"\\s*:\\s*)("(?:\\\\.|[^"\\\\])*"|[^,}\\s]+)`, "gi"), "$1\"__redacted__\"")
       .replace(new RegExp(`(${secretName}\\s*[:=]\\s*)[^\\s;&,}]+`, "gi"), "$1__redacted__")
+      .replace(/((?:media_id|mediaId|actor_id|actorID|doc_id|fb_dtsg|lsd|jazoest|av|__user)\s*["']?\s*[:=]\s*["']?)[^"'\s,;&}]+/gi, "$1__redacted__")
+      // Bare and composite Instagram IDs can occur inside a server error message.
+      .replace(/\d+(?:_\d+)?/g, "__redacted__")
       .slice(0, MAX_PREVIEW_LENGTH);
   }
 
@@ -52,7 +55,7 @@
   function safeHeaderNames(names) {
     if (!Array.isArray(names)) return [];
     return names
-      .filter((name) => !/authorization|cookie|csrf|token/i.test(String(name)))
+      .filter((name) => !/authorization|cookie|csrf|token|lsd|fb_dtsg|jazoest/i.test(String(name)))
       .slice(0, 20);
   }
 
@@ -61,6 +64,7 @@
     if (!source) return "";
 
     const isError = status >= 400;
+    if (kind === "config") return `[script response omitted; ${source.length} chars]`;
     if (kind === "list" && !isError) {
       return `[list response omitted; ${source.length} chars]`;
     }
@@ -70,12 +74,23 @@
 
     let data;
     try {
-      data = JSON.parse(source);
+      const jsonText = source.replace(/^\s*for\s*\(\s*;;\s*\)\s*;/, "");
+      data = JSON.parse(jsonText);
     } catch (_) {
       return sanitizeText(source);
     }
 
     if (!data || typeof data !== "object") return sanitizeText(source);
+    const hasErrors = Array.isArray(data.errors) && data.errors.length > 0;
+    if (kind === "unsave" && data.data && !hasErrors) {
+      return `[unsave response omitted; ${source.length} chars]`;
+    }
+    if (hasErrors) {
+      // GraphQL errors can echo variables, actor IDs or media IDs. Keep only
+      // the transport status; never copy those messages into an export.
+      return `[GraphQL error omitted; ${source.length} chars]`;
+    }
+
     const safe = {};
     for (const key of ["status", "message", "code", "error_type"]) {
       if (data[key] !== undefined && data[key] !== null) {
@@ -103,7 +118,7 @@
         started: 0,
         completed: 0,
         errors: 0,
-        byKind: { list: 0, unsave: 0, runtime: 0 },
+        byKind: { list: 0, config: 0, unsave: 0, runtime: 0 },
         byStatus: {}
       };
     }
@@ -114,7 +129,7 @@
 
     begin(details) {
       const settings = details || {};
-      const kind = settings.kind === "list" ? "list" : "unsave";
+      const kind = settings.kind === "list" || settings.kind === "config" ? settings.kind : "unsave";
       this.summary.started += 1;
       this.summary.byKind[kind] += 1;
       return {
@@ -130,7 +145,7 @@
     finish(token, details) {
       const info = details || {};
       const status = Number(info.status) || 0;
-      const kind = token && token.kind === "list" ? "list" : "unsave";
+      const kind = token && (token.kind === "list" || token.kind === "config") ? token.kind : "unsave";
       const event = {
         timestamp: token ? token.timestamp : this.timestamp(),
         kind,

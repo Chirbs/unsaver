@@ -16,15 +16,77 @@ function jsonResponse(status, payload, headers) {
   };
 }
 
+const TEST_GRAPHQL_CONTEXT = {
+  docId: "123456789012345",
+  actorId: "17841400123456789",
+  lsd: "test-lsd",
+  dtsg: "test-dtsg"
+};
+
+function mediaIdFromRequest(options) {
+  const body = options && options.body ? String(options.body) : "";
+  const params = new URLSearchParams(body);
+  const variables = JSON.parse(params.get("variables") || "{}");
+  return variables.input && variables.input.media_id;
+}
+
+function copiedHeaders(response) {
+  const headers = {};
+  for (const name of ["content-type", "retry-after"]) {
+    const value = response.headers && response.headers.get ? response.headers.get(name) : null;
+    if (value) headers[name] = value;
+  }
+  return headers;
+}
+
+function pageConfigFixture() {
+  const page = {
+    require: [["ScheduledServerJS", "handle", null, [
+      ["DTSGInitialData", [], { token: "dtsg-current" }, 1],
+      ["LSD", [], { token: "lsd-current" }, 2],
+      ["CurrentUserInitialData", [], { IG_USER_EIMU: 0, APP_ID: "936619743392459" }, 3],
+      ["SiteData", [], { haste_session: "hs-current", __spin_r: 1060658064 }, 4]
+    ]]]
+  };
+  return [
+    JSON.stringify(page).replace('"IG_USER_EIMU":0', '"IG_USER_EIMU":17841400123456789'),
+    JSON.stringify({ u: "/ajax.php?__user=0&jazoest=2999&__comet_req=7&_hs=hs-current" })
+  ];
+}
+
 function clientWithFetch(fetchImpl, options) {
+  const settings = options || {};
+  const wrappedFetch = async (url, requestOptions) => {
+    const response = await fetchImpl(url, requestOptions);
+    if (url !== `${Core.BASE_URL}${Core.GRAPHQL_PATH}`) return response;
+
+    // Most older mocks returned the old REST success shape. Translate only that
+    // shape; explicit GraphQL errors and HTTP errors remain under test.
+    const text = await response.text();
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch (_) {
+      return jsonResponse(response.status, text, copiedHeaders(response));
+    }
+    if (payload && payload.status === "ok") {
+      const id = mediaIdFromRequest(requestOptions);
+      return jsonResponse(200, {
+        data: { xig_media_unsave: { media: { id: `${id}_123` } } }
+      }, copiedHeaders(response));
+    }
+    return jsonResponse(response.status, text, copiedHeaders(response));
+  };
+
   return new Core.UnsaverClient({
-    fetchImpl,
+    fetchImpl: wrappedFetch,
     getCsrfToken: () => "test-csrf",
     delayMs: 0,
     listDelayMs: 0,
     maxRequestsPerWindow: 1000,
     sleepImpl: async () => {},
-    ...options
+    graphqlContext: TEST_GRAPHQL_CONTEXT,
+    ...settings
   });
 }
 
@@ -46,6 +108,22 @@ test("extractMediaId supports current and GraphQL-shaped saved items", () => {
 test("parseJsonPreservingIds keeps large numeric media IDs exact", () => {
   const parsed = Core.parseJsonPreservingIds('{"pk":3512345678901234567}');
   assert.equal(parsed.pk, "3512345678901234567");
+  const actor = Core.parseJsonPreservingIds('{"IG_USER_EIMU":17841400123456789,"pk":123}');
+  assert.equal(actor.IG_USER_EIMU, "17841400123456789");
+  assert.equal(actor.pk, 123);
+});
+
+test("numeric ID prequote fallback works without JSON reviver context.source", () => {
+  const raw = '{"pk":3512345678901234567,"IG_USER_EIMU":17841400123456789,"doc_id":123456789012345678,"APP_ID":936619743392459,"small":123,"note":"\\\"pk\\\":3512345678901234567"}';
+  // Parse the transformed raw JSON without a reviver: this is the fallback
+  // path used by browsers where JSON.parse does not provide context.source.
+  const parsed = JSON.parse(Core.quoteLargeNumericIds(raw));
+  assert.equal(parsed.pk, "3512345678901234567");
+  assert.equal(parsed.IG_USER_EIMU, "17841400123456789");
+  assert.equal(parsed.doc_id, "123456789012345678");
+  assert.equal(parsed.APP_ID, 936619743392459);
+  assert.equal(parsed.small, 123);
+  assert.equal(parsed.note, '"pk":3512345678901234567');
 });
 
 test("extractMediaId recovers exact digits from a string id after numeric rounding", () => {
@@ -131,8 +209,9 @@ test("run lists every page and unsaves each unique media id", async () => {
   assert.equal(requests.length, 4);
   assert.match(requests[0].url, /page_size=100/);
   assert.match(requests[1].url, /max_id=cursor-1/);
-  assert.match(requests[2].url, /\/api\/v1\/web\/save\/111\/unsave\/$/);
-  assert.match(requests[3].url, /\/api\/v1\/web\/save\/222\/unsave\/$/);
+  assert.equal(requests[2].url, `${Core.BASE_URL}${Core.GRAPHQL_PATH}`);
+  assert.equal(requests[3].url, `${Core.BASE_URL}${Core.GRAPHQL_PATH}`);
+  assert.deepEqual([mediaIdFromRequest(requests[2].options), mediaIdFromRequest(requests[3].options)], ["111", "222"]);
   assert.equal(requests[2].options.method, "POST");
   assert.equal(requests[2].options.headers["x-csrftoken"], "test-csrf");
   assert.equal(requests[2].options.credentials, "include");
@@ -140,15 +219,14 @@ test("run lists every page and unsaves each unique media id", async () => {
 
 test("run unsaves only the middle when first and last items are kept", async () => {
   const unsavedIds = [];
-  const client = clientWithFetch(async (url) => {
+  const client = clientWithFetch(async (url, options) => {
     if (url.includes("/api/v1/feed/saved/posts/")) {
       return jsonResponse(200, {
         items: [1, 2, 3, 4, 5].map((id) => ({ media: { pk: id } })),
         more_available: false
       });
     }
-    const match = url.match(/\/save\/(\d+)\/unsave\/$/);
-    unsavedIds.push(match[1]);
+    unsavedIds.push(mediaIdFromRequest(options));
     return jsonResponse(200, { status: "ok" });
   }, { keepFirst: 1, keepLast: 1 });
 
@@ -330,8 +408,8 @@ test("normalizeCount accepts zero and bounds saved settings", () => {
 
 test("quick mode removes only five recent IDs without loading remaining pages", async () => {
   const requests = [];
-  const client = clientWithFetch(async (url) => {
-    requests.push(url);
+  const client = clientWithFetch(async (url, options) => {
+    requests.push({ url, options });
     if (url.includes("/api/v1/feed/saved/posts/")) {
       return jsonResponse(200, {
         items: [1, 2, 3, 4, 5, 6, 7].map((id) => ({ media: { pk: id } })),
@@ -351,17 +429,17 @@ test("quick mode removes only five recent IDs without loading remaining pages", 
     mode: "recent",
     limit: 5
   });
-  const listRequests = requests.filter((url) => url.includes("/api/v1/feed/saved/posts/"));
+  const listRequests = requests.filter((request) => request.url.includes("/api/v1/feed/saved/posts/"));
   assert.equal(listRequests.length, 1);
-  assert.match(listRequests[0], /page_size=5/);
-  const unsavedIds = requests.slice(1).map((url) => url.match(/\/save\/(\d+)\/unsave\//)[1]);
+  assert.match(listRequests[0].url, /page_size=5/);
+  const unsavedIds = requests.slice(1).map((request) => mediaIdFromRequest(request.options));
   assert.deepEqual(unsavedIds, ["1", "2", "3", "4", "5"]);
 });
 
 test("quick mode handles fewer than five saved items without extra pages", async () => {
   const unsavedIds = [];
   let listRequests = 0;
-  const client = clientWithFetch(async (url) => {
+  const client = clientWithFetch(async (url, options) => {
     if (url.includes("/api/v1/feed/saved/posts/")) {
       listRequests += 1;
       return jsonResponse(200, {
@@ -369,7 +447,7 @@ test("quick mode handles fewer than five saved items without extra pages", async
         more_available: false
       });
     }
-    unsavedIds.push(url.match(/\/save\/(\d+)\/unsave\//)[1]);
+    unsavedIds.push(mediaIdFromRequest(options));
     return jsonResponse(200, { status: "ok" });
   }, { removeLast: 5 });
 
@@ -432,8 +510,8 @@ test("quick mode rejects retention ranges before making requests", async () => {
 test("quick mode sends the exact large ID from the saved feed", async () => {
   const requests = [];
   const exactId = "3512345678901234567";
-  const client = clientWithFetch(async (url) => {
-    requests.push(url);
+  const client = clientWithFetch(async (url, options) => {
+    requests.push({ url, options });
     if (url.includes("/api/v1/feed/saved/posts/")) {
       return jsonResponse(200,
         '{"items":[{"media":{"pk":3512345678901234567,"id":"3512345678901234567_123"}}],"more_available":false}'
@@ -444,6 +522,170 @@ test("quick mode sends the exact large ID from the saved feed", async () => {
 
   const result = await client.run();
   assert.equal(result.unsaved, 1);
-  assert.equal(requests.filter((url) => url.includes("/api/v1/feed/saved/posts/")).length, 1);
-  assert.match(requests[1], new RegExp(`/api/v1/web/save/${exactId}/unsave/$`));
+  assert.equal(requests.filter((request) => request.url.includes("/api/v1/feed/saved/posts/")).length, 1);
+  assert.equal(requests[1].url, `${Core.BASE_URL}${Core.GRAPHQL_PATH}`);
+  assert.equal(mediaIdFromRequest(requests[1].options), exactId);
+});
+
+test("GraphQL doc ID is discovered from the current Relay bundle", () => {
+  const module = (id) => `__d("PolarisAPIUnsavePostMutation_instagramRelayOperation",[],(function(a){a.exports="${id}"}))`;
+  assert.equal(Core.extractGraphqlDocId(module("111222333444555")), "111222333444555");
+  assert.equal(Core.extractGraphqlDocId(module("999888777666555")), "999888777666555");
+  assert.equal(Core.extractGraphqlDocId("__d(\"OtherOperation\",[],(function(a){a.exports=\"123\"})"), "");
+});
+
+test("page config keeps an unquoted large actor ID and reads page tokens", () => {
+  const config = Core.extractPageConfig(pageConfigFixture());
+  assert.equal(config.actorId, "17841400123456789");
+  assert.equal(config.lsd, "lsd-current");
+  assert.equal(config.dtsg, "dtsg-current");
+  assert.equal(config.envelope.__user, "0");
+  assert.equal(config.envelope.jazoest, "2999");
+  assert.equal(config.envelope.__comet_req, "7");
+  assert.equal(config.envelope.__rev, "1060658064");
+
+  const parsed = Core.parseJsonPreservingIds('{"IG_USER_EIMU":17841400123456789}');
+  assert.equal(parsed.IG_USER_EIMU, "17841400123456789");
+});
+
+test("page config uses later define entries instead of the first regex match", () => {
+  const script = (actorId, token) => JSON.stringify({
+    require: [["ScheduledServerJS", "handle", null, [[
+      ["CurrentUserInitialData", [], { IG_USER_EIMU: actorId }, 1],
+      ["LSD", [], { token }, 2]
+    ]]]]
+  });
+  const config = Core.extractPageConfig([
+    script("17841400123456789", "old-token"),
+    script("17841400123456790", "new-token")
+  ]);
+  assert.equal(config.actorId, "17841400123456790");
+  assert.equal(config.lsd, "new-token");
+});
+
+test("page config reads JSON scripts from HTML and ignores JavaScript text", () => {
+  const [configJson, eqmcJson] = pageConfigFixture();
+  const html = `<script>window.fake={IG_USER_EIMU:"999",token:"bad"}</script>` +
+    `<script type="application/json">${configJson}</script>` +
+    `<script id="__eqmc" type="application/json">${eqmcJson}</script>`;
+  const config = Core.extractPageConfig(html);
+  assert.equal(config.actorId, "17841400123456789");
+  assert.equal(config.lsd, "lsd-current");
+  assert.equal(config.envelope.__user, "0");
+
+  const wrapped = Core.extractPageConfig({ scripts: [configJson, eqmcJson] });
+  assert.equal(wrapped.actorId, config.actorId);
+  assert.equal(wrapped.dtsg, config.dtsg);
+});
+
+test("page config does not substitute actorID, ds_user_id or eqmc user", () => {
+  const page = JSON.stringify({
+    require: [["ScheduledServerJS", "handle", null, [[
+      ["CurrentUserInitialData", [], {
+        actorID: "17841400123456789",
+        ds_user_id: "123",
+        USER_ID: "123"
+      }, 1]
+    ]]]]
+  });
+  const config = Core.extractPageConfig([
+    page,
+    JSON.stringify({ u: "/ajax.php?__user=123&jazoest=2999" })
+  ]);
+  assert.equal(config.actorId, "");
+  assert.equal(config.envelope.__user, "123");
+});
+
+test("GraphQL body uses exact media, actor, doc ID and page values", () => {
+  const context = {
+    ...TEST_GRAPHQL_CONTEXT,
+    envelope: { __user: "0", jazoest: "2999", __comet_req: "7" }
+  };
+  const exactId = "3512345678901234567";
+  const params = new URLSearchParams(Core.buildUnsaveBody(context, exactId, 42));
+  const variables = JSON.parse(params.get("variables"));
+  assert.equal(params.get("doc_id"), context.docId);
+  assert.equal(params.get("av"), context.actorId);
+  assert.equal(params.get("fb_dtsg"), context.dtsg);
+  assert.equal(params.get("lsd"), context.lsd);
+  assert.equal(params.get("__user"), "0");
+  assert.equal(params.get("__comet_req"), "7");
+  assert.equal(params.get("fb_api_req_friendly_name"), Core.UNSAVE_OPERATION);
+  assert.deepEqual(variables.input, {
+    media_id: exactId,
+    actor_id: context.actorId,
+    client_mutation_id: "42"
+  });
+});
+
+test("unsave response requires the matching xig_media_unsave result", () => {
+  const exactId = "3512345678901234567";
+  assert.doesNotThrow(() => Core.validateUnsaveResponse({
+    data: { xig_media_unsave: { media: { id: `${exactId}_123` } } }
+  }, exactId));
+  assert.throws(() => Core.validateUnsaveResponse({
+    errors: [{ message: "document not found" }]
+  }, exactId), /GraphQL-ошибку/);
+  assert.throws(() => Core.validateUnsaveResponse({
+    data: { xig_media_unsave: { media: { id: "999_123" } } }
+  }, exactId), /другой публикации/);
+  assert.throws(() => Core.validateUnsaveResponse({
+    data: { xig_media_unsave: { media: null } }
+  }, exactId), /не подтвердил/);
+});
+
+test("unsave discovers doc ID from bounded Instagram scripts", async () => {
+  const requests = [];
+  const module = (id) => `__d("PolarisAPIUnsavePostMutation_instagramRelayOperation",[],(function(a){a.exports="${id}"}))`;
+  const client = new Core.UnsaverClient({
+    fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      if (url.includes("bundle-a.js")) return jsonResponse(200, "no matching operation");
+      if (url.includes("bundle-b.js")) return jsonResponse(200, module("999888777666555"));
+      if (url === `${Core.BASE_URL}${Core.GRAPHQL_PATH}`) {
+        return jsonResponse(200, { data: { xig_media_unsave: { media: { id: "123_456" } } } });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    },
+    pageScripts: pageConfigFixture(),
+    scriptUrls: [
+      "https://static.cdninstagram.com/bundle-a.js",
+      "https://static.cdninstagram.com/bundle-b.js"
+    ],
+    getCsrfToken: () => "test-csrf",
+    delayMs: 0,
+    listDelayMs: 0,
+    maxRequestsPerWindow: 1000,
+    sleepImpl: async () => {}
+  });
+
+  await client.unsave("123");
+  const graphqlRequest = requests.find((request) => request.url === `${Core.BASE_URL}${Core.GRAPHQL_PATH}`);
+  assert.ok(graphqlRequest);
+  const params = new URLSearchParams(graphqlRequest.options.body);
+  assert.equal(params.get("doc_id"), "999888777666555");
+  assert.equal(params.get("av"), "17841400123456789");
+  const bundleRequests = requests.filter((request) => /bundle-[ab]\.js$/.test(request.url));
+  assert.equal(bundleRequests.length, 2);
+  for (const request of bundleRequests) {
+    assert.equal(request.options.credentials, "omit");
+    assert.equal(request.options.headers["x-ig-app-id"], undefined);
+    assert.equal(request.options.headers["x-csrftoken"], undefined);
+  }
+  assert.equal(graphqlRequest.options.credentials, "include");
+});
+
+test("GraphQL errors never fall back to the retired REST unsave route", async () => {
+  const urls = [];
+  const client = clientWithFetch(async (url) => {
+    urls.push(url);
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, { items: [{ media: { pk: 123 } }], more_available: false });
+    }
+    return jsonResponse(200, { errors: [{ message: "The GraphQL document was not found" }] });
+  });
+
+  await assert.rejects(() => client.run(), /GraphQL-ошибку/);
+  assert.equal(urls.some((url) => url.includes("/api/v1/web/save/")), false);
+  assert.equal(urls.filter((url) => url === `${Core.BASE_URL}${Core.GRAPHQL_PATH}`).length, 1);
 });

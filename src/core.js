@@ -23,18 +23,27 @@
   const MAX_PAGES = 1000;
   const MAX_KEEP_COUNT = 1000000;
   const MAX_CONSECUTIVE_NOT_FOUND = 3;
+  const UNSAVE_OPERATION = "PolarisAPIUnsavePostMutation";
+  const GRAPHQL_PATH = "/api/graphql";
+  const MAX_GRAPHQL_SCRIPT_REQUESTS = 12;
   const PRESERVED_ID_KEYS = new Set([
     "pk",
     "media_id",
     "mediaId",
     "media_pk",
+    "strong_id__",
     "id",
+    "IG_USER_EIMU",
+    "actorID",
+    "actor_id",
+    "doc_id",
+    "docId",
+    "APP_ID",
     "next_max_id",
     "nextMaxId",
     "end_cursor",
     "max_id"
   ]);
-
   class CancelledError extends Error {
     constructor() {
       super("Операция отменена");
@@ -100,8 +109,72 @@
     return "";
   }
 
+  function quoteLargeNumericIds(text) {
+    // JSON.parse rounds unsafe integers before a reviver can inspect them on
+    // older Chrome versions. Quote only numeric values belonging to ID keys;
+    // skip string tokens so JSON strings that merely mention an ID are unchanged.
+    const source = String(text);
+    let output = "";
+    let copiedThrough = 0;
+    let index = 0;
+
+    while (index < source.length) {
+      if (source[index] !== '"') {
+        index += 1;
+        continue;
+      }
+
+      const stringStart = index;
+      index += 1;
+      let closed = false;
+      while (index < source.length) {
+        if (source[index] === "\\") {
+          index += 2;
+          continue;
+        }
+        if (source[index] === '"') {
+          index += 1;
+          closed = true;
+          break;
+        }
+        index += 1;
+      }
+      if (!closed) break;
+
+      const stringEnd = index;
+      let colon = index;
+      while (/\s/.test(source[colon] || "")) colon += 1;
+      if (source[colon] !== ":") continue;
+
+      let key;
+      try {
+        key = JSON.parse(source.slice(stringStart, stringEnd));
+      } catch (_) {
+        continue;
+      }
+      if (!PRESERVED_ID_KEYS.has(key)) continue;
+
+      let numberStart = colon + 1;
+      while (/\s/.test(source[numberStart] || "")) numberStart += 1;
+      let numberEnd = numberStart;
+      while (numberEnd < source.length && !/[\s,\}\]]/.test(source[numberEnd])) numberEnd += 1;
+      const token = source.slice(numberStart, numberEnd);
+      if (!/^-?\d{16,}$/.test(token)) {
+        index = stringEnd;
+        continue;
+      }
+
+      output += source.slice(copiedThrough, numberStart) + '"' + token + '"';
+      copiedThrough = numberEnd;
+      index = numberEnd;
+    }
+
+    return output + source.slice(copiedThrough);
+  }
+
   function parseJsonPreservingIds(text) {
-    return JSON.parse(text, (key, value, context) => {
+    const exactText = quoteLargeNumericIds(text);
+    return JSON.parse(exactText, (key, value, context) => {
       if (
         PRESERVED_ID_KEYS.has(key) &&
         typeof value === "number" &&
@@ -125,15 +198,358 @@
     if (typeof value !== "string") return "";
     const trimmed = value.trim();
     if (!trimmed) return "";
-    // Composite IDs are "<media pk>_<owner id>". The unsave route uses PK.
+    // Composite IDs are "<media pk>_<owner id>". GraphQL uses only the PK.
     const match = trimmed.match(/^(\d+)(?:_\d+)?$/);
     return match ? match[1] : trimmed;
+  }
+
+  function isZeroId(value) {
+    return /^0+$/.test(String(value || ""));
   }
 
   function idString(value) {
     if (typeof value === "number" && Number.isFinite(value)) return String(value);
     if (typeof value === "string" && value.trim()) return value.trim();
     return "";
+  }
+
+  function exactNumericId(value) {
+    if (typeof value === "number") {
+      return Number.isSafeInteger(value) && value >= 0 ? String(value) : "";
+    }
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim();
+    return /^\d+$/.test(trimmed) ? trimmed : "";
+  }
+
+  function scriptTexts(source) {
+    if (!source) return [];
+    if (typeof source === "string") return [source];
+    let values;
+    if (Array.isArray(source)) values = source;
+    else if (Array.isArray(source.scripts)) values = source.scripts;
+    else if (source.scripts && typeof source.scripts.length === "number") {
+      values = Array.from(source.scripts);
+    } else return [];
+    return values
+      .map((item) => typeof item === "string" ? item : item && item.textContent || "")
+      .filter((text) => typeof text === "string" && text.length > 0);
+  }
+
+  function extractGraphqlDocId(source) {
+    const text = Array.isArray(source) ? source.join("\n") : String(source || "");
+    const operation = "PolarisAPIUnsavePostMutation_instagramRelayOperation";
+    const patterns = [
+      new RegExp(`__d\\(\\s*["']${operation}["']\\s*,\\s*\\[\\s*\\]\\s*,\\s*\\(\\s*function\\s*\\([^)]*\\)\\s*\\{\\s*[A-Za-z_$][\\w$]*\\.exports\\s*=\\s*["'](\\d+)["']`, "g"),
+      new RegExp(`__d\\(\\s*["']${operation}["'][\\s\\S]{0,1200}?\\.exports\\s*=\\s*["'](\\d+)["']`, "g"),
+      /"PolarisAPIUnsavePostMutation"[\s\S]{0,2000}?"(?:doc_id|queryID)"\s*:\s*"(\d+)"/g
+    ];
+    for (const pattern of patterns) {
+      let match;
+      while ((match = pattern.exec(text))) {
+        if (/^\d+$/.test(match[1])) return match[1];
+      }
+    }
+    return "";
+  }
+
+  const ENVELOPE_KEYS = [
+    "__user", "__a", "__d", "__req", "jazoest", "__comet_req",
+    "_s", "_hs", "__hs", "dpr", "_ccg", "_rev", "_hsi",
+    "_dyn", "_csr", "_hstop", "_hblp", "_slp", "__dyn", "__csr",
+    "__rev", "__ccg", "__hsi", "__spin_r", "__spin_b", "__spin_t"
+  ];
+
+  function extractEqmcEnvelope(source) {
+    const texts = scriptTexts(source);
+    let candidates = [];
+    if (source && typeof source.getElementById === "function") {
+      const element = source.getElementById("__eqmc");
+      if (element && element.textContent) candidates.push(element.textContent);
+    }
+    for (const text of texts) {
+      const match = text.match(/<script\b[^>]*\bid=["']__eqmc["'][^>]*>([\s\S]*?)<\/script\s*>/i);
+      if (match) candidates.push(match[1]);
+      // This also makes the pure parser useful with a script's textContent alone.
+      if (/^\s*\{/.test(text) && text.includes('"u"')) candidates.push(text);
+    }
+
+    for (const candidate of candidates) {
+      try {
+        const parsed = JSON.parse(candidate);
+        if (!parsed || typeof parsed.u !== "string") continue;
+        const url = new URL(parsed.u.replace(/&amp;/g, "&"), BASE_URL);
+        const envelope = {};
+        for (const key of ENVELOPE_KEYS) {
+          if (url.searchParams.has(key)) envelope[key] = url.searchParams.get(key);
+        }
+        return envelope;
+      } catch (_) {
+        // Try the next inline script; a malformed unrelated script is harmless.
+      }
+    }
+    return {};
+  }
+
+  function isRecord(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function htmlScriptEntries(source) {
+    const entries = [];
+    const pattern = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+    let match;
+    while ((match = pattern.exec(String(source || "")))) {
+      const attributes = match[1] || "";
+      const type = attributes.match(/(?:^|\s)type\s*=\s*["']?([^"'\s>]+)/i);
+      const id = attributes.match(/(?:^|\s)id\s*=\s*["']?([^"'\s>]+)/i);
+      entries.push({
+        type: type ? type[1].toLowerCase() : "",
+        id: id ? id[1] : "",
+        text: match[2] || ""
+      });
+    }
+    return entries;
+  }
+
+  function jsonScriptTexts(source) {
+    if (!source) return [];
+    if (typeof source === "string") {
+      if (source.trim().startsWith("{")) return [source];
+      return htmlScriptEntries(source)
+        .filter((script) => script.type === "application/json")
+        .map((script) => script.text);
+    }
+    if (Array.isArray(source)) {
+      const texts = [];
+      for (const item of source) {
+        if (typeof item === "string") texts.push(...jsonScriptTexts(item));
+        else if (item && typeof item.textContent === "string") {
+          const type = String(item.type || "").trim().toLowerCase();
+          if (!type || type === "application/json") texts.push(item.textContent);
+        } else if (item) texts.push(...jsonScriptTexts(item));
+      }
+      return texts;
+    }
+    const scripts = source.scripts;
+    if (scripts && typeof scripts.length === "number") {
+      return Array.from(scripts).flatMap((script) => {
+        if (typeof script === "string") return jsonScriptTexts(script);
+        if (!script || script.src) return [];
+        const type = String(script.type || "").trim().toLowerCase();
+        if (type && type !== "application/json") return [];
+        return [script.textContent || ""];
+      });
+    }
+    return [];
+  }
+
+  function visitPageConfigScripts(scripts, visitor) {
+    const define = (entry) => {
+      if (!Array.isArray(entry)) return;
+      const [name, , value, id] = entry;
+      if (typeof name === "string" && typeof id === "number" && id > 0) {
+        visitor.define(name, value, id);
+      }
+    };
+    const handle = (item) => {
+      if (Array.isArray(item)) {
+        // Accept both a single define tuple and the nested list of tuples used
+        // by ScheduledServerJS payloads.
+        if (typeof item[0] === "string" && typeof item[3] === "number") define(item);
+        else for (const entry of item) define(entry);
+        return;
+      }
+      if (!isRecord(item) || !isRecord(item.__bbox)) return;
+      walk(item.__bbox.require);
+      if (Array.isArray(item.__bbox.define)) {
+        for (const entry of item.__bbox.define) define(entry);
+      }
+    };
+    const walk = (modules) => {
+      if (!Array.isArray(modules)) return;
+      for (const module of modules) {
+        if (!Array.isArray(module)) continue;
+        const [name, command, , items] = module;
+        if (!Array.isArray(items)) continue;
+        if (name === "Bootloader" && command === "handlePayload") visitor.bootloader(items);
+        if ((name === "ScheduledServerJS" || name === "ScheduledServerJSWithCSS") && command === "handle") {
+          for (const item of items) handle(item);
+        }
+      }
+    };
+
+    for (const text of scripts) {
+      let parsed;
+      try {
+        parsed = parseJsonPreservingIds(text);
+      } catch (_) {
+        continue;
+      }
+      if (isRecord(parsed)) walk(parsed.require);
+    }
+  }
+
+  function extractPageConfig(source) {
+    // Later define entries replace earlier ones, matching the page's module
+    // ordering. Only JSON scripts are inspected; arbitrary JS/HTML text cannot
+    // accidentally supply actor or token values.
+    const entries = new Map();
+    visitPageConfigScripts(jsonScriptTexts(source), {
+      define: (name, value) => entries.set(name, value),
+      bootloader: () => {}
+    });
+    const entry = (name) => {
+      const value = entries.get(name);
+      return isRecord(value) ? value : {};
+    };
+    const stringField = (object, key) => (
+      isRecord(object) && typeof object[key] === "string" ? object[key] : ""
+    );
+    const idField = (object, key) => (
+      isRecord(object) ? exactNumericId(object[key]) : ""
+    );
+
+    const user = entry("CurrentUserInitialData");
+    const site = entry("SiteData");
+    const connection = entry("WebConnectionClassServerGuess");
+    // Some Instagram pages still expose the revision as client_revision;
+    // __spin_r is the current name used by the web envelope.
+    const spinR = idField(site, "__spin_r") || idField(site, "client_revision");
+    const siteFields = {
+      __hs: stringField(site, "haste_session"),
+      dpr: idField(site, "pr") || stringField(site, "pr"),
+      __ccg: stringField(connection, "connectionClass"),
+      __rev: spinR,
+      __hsi: idField(site, "hsi") || stringField(site, "hsi"),
+      __spin_r: spinR,
+      __spin_b: stringField(site, "__spin_b"),
+      __spin_t: idField(site, "__spin_t")
+    };
+    const envelope = {};
+    for (const [key, value] of Object.entries(siteFields)) {
+      if (value) envelope[key] = value;
+    }
+
+    return {
+      // The GraphQL actor is CurrentUserInitialData.IG_USER_EIMU. Do not
+      // substitute actorID, ds_user_id, USER_ID or the eqmc __user value.
+      actorId: idField(user, "IG_USER_EIMU"),
+      appId: idField(user, "APP_ID") || stringField(user, "APP_ID"),
+      lsd: stringField(entry("LSD"), "token"),
+      dtsg: stringField(entry("DTSGInitData"), "token") ||
+        stringField(entry("DTSGInitialData"), "token"),
+      envelope: { ...envelope, ...extractEqmcEnvelope(source) }
+    };
+  }
+
+  function isAllowedGraphqlScriptUrl(value) {
+    try {
+      const url = new URL(String(value || ""), BASE_URL);
+      const host = url.hostname.toLowerCase();
+      const allowed = host === "instagram.com" || host === "www.instagram.com" ||
+        host.endsWith(".cdninstagram.com") || host === "static.xx.fbcdn.net" ||
+        host.endsWith(".fbcdn.net");
+      return url.protocol === "https:" && allowed && /\.js$/.test(url.pathname);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function graphqlScriptUrls(documentObject, performanceObject, extraUrls) {
+    const urls = [];
+    if (documentObject && documentObject.scripts) {
+      for (const script of Array.from(documentObject.scripts)) {
+        if (script.src) urls.push(script.src);
+      }
+    }
+    if (performanceObject && typeof performanceObject.getEntriesByType === "function") {
+      for (const entry of performanceObject.getEntriesByType("resource") || []) {
+        if (entry && entry.name) urls.push(entry.name);
+      }
+    }
+    for (const url of extraUrls || []) urls.push(url);
+    return Array.from(new Set(urls)).filter(isAllowedGraphqlScriptUrl);
+  }
+
+  function jazoestForDtsg(dtsg) {
+    let sum = 0;
+    for (const character of String(dtsg || "")) sum += character.charCodeAt(0);
+    return sum ? `2${sum}` : "";
+  }
+
+  function buildUnsaveBody(context, mediaIdValue, clientMutationId) {
+    const settings = context || {};
+    const docId = exactNumericId(firstValue(settings.docId, settings.doc_id));
+    const actorId = exactNumericId(firstValue(settings.actorId, settings.actor_id));
+    const mediaId = mediaIdString(mediaIdValue);
+    const lsd = idString(firstValue(settings.lsd));
+    const dtsg = idString(firstValue(settings.dtsg, settings.fb_dtsg));
+    if (!docId || isZeroId(docId) || !actorId || isZeroId(actorId) || !/^\d+$/.test(mediaId) || !lsd || !dtsg) {
+      throw new UnsaverError("Не удалось подготовить GraphQL unsave: обновите страницу Instagram и проверьте вход");
+    }
+
+    const envelope = settings.envelope && typeof settings.envelope === "object"
+      ? settings.envelope
+      : {};
+    const fields = {};
+    for (const key of ENVELOPE_KEYS) {
+      if (envelope[key] !== undefined && envelope[key] !== null && envelope[key] !== "") {
+        fields[key] = String(envelope[key]);
+      }
+    }
+    fields.av = actorId;
+    fields.__d = fields.__d || "www";
+    fields.__a = fields.__a || "1";
+    fields.fb_dtsg = dtsg;
+    fields.jazoest = fields.jazoest || idString(firstValue(settings.jazoest)) || jazoestForDtsg(dtsg);
+    fields.lsd = lsd;
+    fields.fb_api_caller_class = "RelayModern";
+    fields.fb_api_req_friendly_name = UNSAVE_OPERATION;
+    fields.variables = JSON.stringify({
+      input: {
+        media_id: mediaId,
+        actor_id: actorId,
+        client_mutation_id: String(clientMutationId)
+      }
+    });
+    fields.server_timestamps = "true";
+    fields.doc_id = docId;
+    return new URLSearchParams(fields).toString();
+  }
+
+  function graphQLErrorMessage(payload) {
+    const errors = payload && Array.isArray(payload.errors) ? payload.errors : [];
+    for (const error of errors) {
+      if (!error || typeof error !== "object") continue;
+      const code = firstValue(error.code, error.error_code, error.status);
+      if (code !== undefined && code !== null && code !== "") {
+        return `code ${String(code).replace(/[^\w-]/g, "").slice(0, 40)}`;
+      }
+    }
+    const code = payload && payload.code;
+    return code !== undefined && code !== null && code !== ""
+      ? `code ${String(code).replace(/[^\w-]/g, "").slice(0, 40)}`
+      : "";
+  }
+
+  function validateUnsaveResponse(payload, expectedMediaId) {
+    if (payload && Array.isArray(payload.errors) && payload.errors.length) {
+      const detail = graphQLErrorMessage(payload);
+      throw new UnsaverError(`Instagram вернул GraphQL-ошибку${detail ? `: ${detail}` : ""}`, 200);
+    }
+    const root = payload && payload.data && payload.data.xig_media_unsave;
+    const media = root && root.media;
+    const responseId = media ? mediaIdString(media.id) : "";
+    if (!responseId) {
+      const detail = graphQLErrorMessage(payload);
+      throw new UnsaverError(`Instagram не подтвердил удаление сохранённой публикации${detail ? `: ${detail}` : ""}`, 200);
+    }
+    const expected = mediaIdString(expectedMediaId);
+    if (expected && responseId !== expected) {
+      throw new UnsaverError("Instagram подтвердил удаление другой публикации", 200);
+    }
+    return payload;
   }
 
   function extractMediaId(item) {
@@ -254,6 +670,17 @@
       this.maxRequestsPerWindow = settings.maxRequestsPerWindow || MAX_REQUESTS_PER_WINDOW;
       this.sleepImpl = settings.sleepImpl || null;
       this.now = settings.now || Date.now;
+      this.document = settings.document !== undefined
+        ? settings.document
+        : (typeof document !== "undefined" ? document : null);
+      this.performance = settings.performance !== undefined
+        ? settings.performance
+        : (typeof performance !== "undefined" ? performance : null);
+      this.pageSource = settings.pageScripts || this.document;
+      this.scriptUrls = settings.scriptUrls || [];
+      this.suppliedGraphqlContext = settings.graphqlContext || settings.pageContext || settings.pageConfig || null;
+      this.graphqlContextPromise = null;
+      this.mutationSequence = 0;
       this.cancelled = false;
       this.lastRequestAt = null;
       this.requestTimes = [];
@@ -289,7 +716,7 @@
     }
 
     async pace(kind) {
-      const delayMs = kind === "list" ? this.listDelayMs : this.delayMs;
+      const delayMs = kind === "unsave" ? this.delayMs : this.listDelayMs;
       while (true) {
         this.throwIfCancelled();
         const now = this.now();
@@ -331,15 +758,18 @@
       const settings = options || {};
       const method = settings.method || "GET";
       const expectJson = settings.expectJson !== false;
-      const kind = settings.kind === "list" ? "list" : "unsave";
+      const kind = settings.kind === "list" || settings.kind === "config" ? settings.kind : "unsave";
       let lastError = null;
 
       for (let attempt = 0; attempt < 4; attempt += 1) {
         this.throwIfCancelled();
         await this.pace(kind);
 
-        const url = BASE_URL + path;
-        const requestHeaders = this.headers(method);
+        const requestUrl = String(path);
+        const url = /^https?:\/\//i.test(requestUrl) ? requestUrl : BASE_URL + requestUrl;
+        const requestHeaders = kind === "config"
+          ? { accept: "application/javascript,*/*;q=0.8" }
+          : { ...this.headers(method), ...(settings.headers || {}) };
         const diagnostic = this.diagnostics
           ? this.diagnostics.begin({
               kind,
@@ -354,7 +784,10 @@
         try {
           response = await this.fetchImpl(url, {
             method,
-            credentials: "include",
+            // Public bundles do not need Instagram cookies. Avoid credentials
+            // and custom headers on cross-origin CDN requests (and their CORS
+            // preflight); API requests retain the session and CSRF headers.
+            credentials: kind === "config" ? "omit" : "include",
             cache: "no-store",
             headers: requestHeaders,
             body: method === "GET" ? undefined : (settings.body || "")
@@ -412,11 +845,14 @@
           throw new UnsaverError(message, status);
         }
 
+        if (settings.rawResponse) return { raw: text };
         if (!text) return {};
 
         let data;
         try {
-          data = parseJsonPreservingIds(text);
+          // Instagram occasionally prefixes GraphQL JSON with an anti-XSSI line.
+          const jsonText = text.replace(/^\s*for\s*\(\s*;;\s*\)\s*;/, "");
+          data = parseJsonPreservingIds(jsonText);
         } catch (_) {
           if (expectJson) {
             throw new UnsaverError("Instagram вернул не JSON. Возможно, изменился API или нужен повторный вход", status);
@@ -434,6 +870,82 @@
       }
 
       throw lastError || new UnsaverError("Не удалось выполнить запрос к Instagram");
+    }
+
+    async getGraphqlContext() {
+      if (!this.graphqlContextPromise) {
+        this.graphqlContextPromise = this.resolveGraphqlContext().catch((error) => {
+          this.graphqlContextPromise = null;
+          throw error;
+        });
+      }
+      return this.graphqlContextPromise;
+    }
+
+    async resolveGraphqlContext() {
+      let supplied = this.suppliedGraphqlContext;
+      if (typeof supplied === "function") supplied = await supplied(this.document);
+      supplied = supplied || {};
+      const page = extractPageConfig(this.pageSource);
+      let docId = firstValue(supplied.docId, supplied.doc_id, extractGraphqlDocId(scriptTexts(this.pageSource)));
+
+      if (!docId) {
+        const urls = graphqlScriptUrls(this.document, this.performance, this.scriptUrls);
+        for (const url of urls.slice(0, MAX_GRAPHQL_SCRIPT_REQUESTS)) {
+          this.throwIfCancelled();
+          try {
+            const result = await this.request(url, {
+              method: "GET",
+              kind: "config",
+              rawResponse: true,
+              expectJson: false
+            });
+            docId = extractGraphqlDocId(result.raw || "");
+            if (docId) break;
+          } catch (error) {
+            if (error.name === "CancelledError" || [401, 403, 429].includes(error.status)) throw error;
+            // A missing or unavailable bundle is not a reason to use a stale ID.
+          }
+        }
+      }
+
+      const context = {
+        docId: exactNumericId(docId),
+        actorId: exactNumericId(firstValue(supplied.actorId, supplied.actor_id, page.actorId)),
+        appId: exactNumericId(firstValue(supplied.appId, page.appId)) || APP_ID,
+        lsd: idString(firstValue(supplied.lsd, page.lsd)),
+        dtsg: idString(firstValue(supplied.dtsg, supplied.fb_dtsg, page.dtsg)),
+        envelope: { ...page.envelope, ...(supplied.envelope || {}) }
+      };
+      if (!context.docId || isZeroId(context.docId)) {
+        throw new UnsaverError("Не удалось найти текущий doc_id GraphQL mutation. Обновите страницу Instagram и повторите попытку");
+      }
+      if (!context.actorId || isZeroId(context.actorId)) {
+        throw new UnsaverError("Не найден актуальный actor_id на странице Instagram. Обновите страницу и проверьте вход");
+      }
+      if (!context.lsd || !context.dtsg) {
+        throw new UnsaverError("Не найдены page-токены Instagram. Обновите страницу и проверьте вход");
+      }
+      return context;
+    }
+
+    async unsave(mediaId) {
+      const context = await this.getGraphqlContext();
+      this.mutationSequence += 1;
+      const body = buildUnsaveBody(context, mediaId, this.mutationSequence);
+      const payload = await this.request(GRAPHQL_PATH, {
+        method: "POST",
+        body,
+        expectJson: true,
+        kind: "unsave",
+        mediaId,
+        headers: {
+          "x-ig-app-id": context.appId,
+          "x-fb-lsd": context.lsd,
+          "x-fb-friendly-name": UNSAVE_OPERATION
+        }
+      });
+      return validateUnsaveResponse(payload, mediaId);
     }
 
     async listIds(onProgress, limit) {
@@ -556,13 +1068,7 @@
         }
 
         try {
-          await this.request(`/api/v1/web/save/${encodeURIComponent(id)}/unsave/`, {
-            method: "POST",
-            body: "",
-            expectJson: false,
-            kind: "unsave",
-            mediaId: id
-          });
+          await this.unsave(id);
           unsaved += 1;
           consecutiveNotFound = 0;
         } catch (error) {
@@ -619,6 +1125,9 @@
   return {
     APP_ID,
     BASE_URL,
+    GRAPHQL_PATH,
+    UNSAVE_OPERATION,
+    MAX_GRAPHQL_SCRIPT_REQUESTS,
     DEFAULT_DELAY_MS,
     DEFAULT_LIST_DELAY_MS,
     PAGE_SIZE,
@@ -629,11 +1138,19 @@
     CancelledError,
     UnsaverError,
     UnsaverClient,
+    buildUnsaveBody,
+    exactNumericId,
+    extractGraphqlDocId,
+    extractPageConfig,
+    graphqlScriptUrls,
+    isAllowedGraphqlScriptUrl,
+    validateUnsaveResponse,
     extractMediaId,
     normalizeCount,
     normalizeDelay,
     normalizeListDelay,
     parseJsonPreservingIds,
+    quoteLargeNumericIds,
     parseRetryAfter,
     parseSavedPage,
     readCookie,
