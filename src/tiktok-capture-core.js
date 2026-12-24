@@ -875,12 +875,15 @@
       const needsCollectionItems = !confirmedEmptyCollections;
       // Capture-only runs never send POST /api/item/collect/. Requiring that
       // response here made every successful automatic capture look partial.
-      // Removal runs keep the strict default and still require confirmation.
+      // Delete-all removal deliberately does not require collection responses.
       const requireRemoval = settings.requireRemoval !== false;
+      const requireCollections = settings.requireCollections !== false;
       const required = [
         { path: FAVORITES_PATH, label: "Список избранного" },
-        { path: COLLECTIONS_PATH, label: "Список коллекций" },
-        ...(needsCollectionItems ? [{ path: COLLECTION_ITEMS_PATH, label: "Содержимое коллекций" }] : []),
+        ...(requireCollections ? [{ path: COLLECTIONS_PATH, label: "Список коллекций" }] : []),
+        ...(requireCollections && needsCollectionItems
+          ? [{ path: COLLECTION_ITEMS_PATH, label: "Содержимое коллекций" }]
+          : []),
         ...(requireRemoval ? [{ path: UNSAVE_PATH, label: "Подтверждение удаления" }] : [])
       ];
       const matches = (item, entry) => entry.path === item.path &&
@@ -1332,9 +1335,9 @@
     return Array.from(saved).filter((id) => !collected.has(id));
   }
 
-  // Best-effort removal may continue when collection enumeration is incomplete
-  // or a collection response has no usable list. Explicit TikTok status/HTTP
-  // errors still stop the operation; they are not guessed away.
+  // Best-effort removal may skip a failed collection read and use the IDs that
+  // were actually returned. Keep unknown programmer errors fail-closed, and
+  // never swallow cancellation or profile/account failures.
   const BEST_EFFORT_COLLECTION_ERRORS = new Set([
     "INCOMPLETE_COLLECTION",
     "INCOMPLETE_COLLECTION_LIST",
@@ -1348,7 +1351,22 @@
     "EMPTY_PAGE",
     "PAGINATION_STALLED",
     "CURSOR_LOOP",
-    "TOO_MANY_PAGES"
+    "TOO_MANY_PAGES",
+    "TIKTOK_STATUS",
+    "TIKTOK_HEADER_ERROR",
+    "HTTP_ERROR",
+    "NETWORK_ERROR",
+    "RESPONSE_ERROR",
+    "EMPTY_RESPONSE",
+    "INVALID_JSON",
+    "INVALID_STATUS",
+    "AMBIGUOUS_RESPONSE",
+    "INVALID_ITEM",
+    "AMBIGUOUS_ITEM",
+    "INVALID_COLLECTION",
+    "AMBIGUOUS_COLLECTION",
+    "INVALID_COLLECTION_TOTAL",
+    "INVALID_LIST"
   ]);
 
   function isBestEffortCollectionError(error) {
@@ -1359,6 +1377,7 @@
     const settings = options || {};
     const strict = settings.strict === true;
     const bestEffort = settings.bestEffort === true;
+    const favoritesOnly = settings.favoritesOnly === true;
     const fetchImpl = settings.fetchImpl || ((...args) => globalThis.fetch(...args));
     const context = settings.context ? { ...settings.context } : extractContext(
       settings.document || (typeof document !== "undefined" ? document : null),
@@ -1481,7 +1500,11 @@
 
     let collections = [];
     try {
-      const page = await walk("collections");
+      // Delete-all mode never requests collection endpoints. An empty synthetic
+      // page keeps the normal summary shape without doing any collection work.
+      const page = favoritesOnly
+        ? { items: [], pages: 0, total: "" }
+        : await walk("collections");
       summary.collectionListPages = page.pages;
       if (strict && page.total && page.total !== String(new Set(page.items.map((item) => strictCollectionId(item))).size)) {
         const error = new CaptureError("Список коллекций прочитан неполностью", "INCOMPLETE_COLLECTION_LIST");
@@ -1582,7 +1605,9 @@
       collectionIds: Array.from(collectionIds),
       collectionItemIds: Array.from(collectionItemIds),
       collectionUnionIds: Array.from(collectionItemIds),
-      idsToUnsave: complete || bestEffort ? selectIdsOutsideCollections(savedIds, collectionItemIds) : [],
+      idsToUnsave: complete || bestEffort
+        ? (favoritesOnly ? Array.from(savedIds) : selectIdsOutsideCollections(savedIds, collectionItemIds))
+        : [],
       errors: errors.map((error) => ({
         code: error.code || "CAPTURE_ERROR",
         message: error.message || "Ошибка сбора"
@@ -1592,19 +1617,19 @@
 
   async function enumerateForUnsave(options) {
     const settings = options || {};
-    // Removal is explicitly best-effort by default at the user's request.
-    // Callers that need the old fail-closed behavior can pass bestEffort:false.
+    // Removal is best-effort by default at the user's request. Callers that
+    // need the old fail-closed behavior can pass bestEffort:false.
     const bestEffort = settings.bestEffort !== false;
-    const result = await collectLists({ ...settings, strict: true, bestEffort });
-    if (!result.complete) {
-      const onlyCollectionEnumerationIncomplete = result.errors.every(isBestEffortCollectionError);
-      if (!bestEffort || !onlyCollectionEnumerationIncomplete) {
-        throw new CaptureError("Полный union коллекций не получен; удаление запрещено", "INCOMPLETE_ENUMERATION");
-      }
+    const favoritesOnly = settings.favoritesOnly === true;
+    const result = await collectLists({ ...settings, strict: true, bestEffort, favoritesOnly });
+    if (!result.complete && !bestEffort) {
+      throw new CaptureError("Полный union коллекций не получен; удаление запрещено", "INCOMPLETE_ENUMERATION");
     }
     return {
       ...result,
-      idsToUnsave: selectIdsOutsideCollections(result.savedIds, result.collectionItemIds)
+      idsToUnsave: favoritesOnly
+        ? result.savedIds.slice()
+        : selectIdsOutsideCollections(result.savedIds, result.collectionItemIds)
     };
   }
 
@@ -1802,6 +1827,10 @@
     return { ...enumeration, unsaved, skipped: 0, remaining: 0 };
   }
 
+  async function removeAllFavorites(options) {
+    return removeOutsideCollections({ ...(options || {}), favoritesOnly: true });
+  }
+
   return {
     ORIGIN,
     FAVORITES_PATH,
@@ -1833,6 +1862,7 @@
     collectLists,
     enumerateForUnsave,
     removeOutsideCollections,
+    removeAllFavorites,
     selectIdsOutsideCollections,
     strictItemId,
     strictCollectionId,
