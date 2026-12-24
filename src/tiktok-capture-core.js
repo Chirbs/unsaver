@@ -50,6 +50,32 @@
   const DEFAULT_RETRY_DELAY_MS = 500;
   const MAX_RETRY_DELAY_MS = 5000;
   const COLLECTION_ITEM_PAGE_SIZE = 30;
+  const MAX_REMOVAL_COUNT = 1000000;
+
+  function normalizeRemovalCount(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number < 0) return 0;
+    return Math.min(MAX_REMOVAL_COUNT, Math.floor(number));
+  }
+
+  // TikTok's Saved feed is consumed in API order. Do not sort by createTime:
+  // that is the publication date, not a confirmed saved-at ordering. As in
+  // Instagram, keepLast is a prefix and keepFirst is a suffix of this list.
+  function selectIdsToUnsave(ids, keepFirst, keepLast) {
+    const list = Array.isArray(ids) ? ids : [];
+    const keepOldest = normalizeRemovalCount(keepFirst);
+    const keepNewest = normalizeRemovalCount(keepLast);
+    if (keepOldest + keepNewest >= list.length) return [];
+    return list.slice(keepNewest, list.length - keepOldest);
+  }
+
+  function selectIdsForRemoval(ids, options) {
+    const settings = options || {};
+    const list = Array.isArray(ids) ? ids.slice() : [];
+    const quickLimit = normalizeRemovalCount(settings.removeLast);
+    if (quickLimit > 0) return list.slice(0, quickLimit);
+    return selectIdsToUnsave(list, settings.keepFirst, settings.keepLast);
+  }
 
   class CaptureError extends Error {
     constructor(message, code) {
@@ -1400,6 +1426,7 @@
     const strict = settings.strict === true;
     const bestEffort = settings.bestEffort === true;
     const favoritesOnly = settings.favoritesOnly === true;
+    const favoritesCandidateLimit = normalizeRemovalCount(settings.favoritesCandidateLimit);
     const fetchImpl = settings.fetchImpl || ((...args) => globalThis.fetch(...args));
     const context = settings.context ? { ...settings.context } : extractContext(
       settings.document || (typeof document !== "undefined" ? document : null),
@@ -1421,7 +1448,9 @@
       collections: 0,
       favorites: 0,
       favoritesTotal: "",
-      favoritesComplete: false
+      favoritesComplete: false,
+      favoritesLimitReached: false,
+      favoritesStopped: false
     };
 
     function pageLimit(total) {
@@ -1452,6 +1481,7 @@
       let total = "";
       let maxPages = pageLimit(total);
       while (pages < maxPages) {
+        if (settings.shouldStop && settings.shouldStop()) return { items, pages, total, stopped: true };
         if (settings.signal && settings.signal.aborted) throw new CaptureError("Сбор отменён", "CANCELLED");
         const payload = await fetchJson(
           fetchImpl,
@@ -1461,6 +1491,7 @@
           settings.signal,
           settings
         );
+        if (settings.shouldStop && settings.shouldStop()) return { items, pages, total, stopped: true };
         const page = parseListPage(payload, kind, { strict });
         if (page.total) {
           if (total && total !== page.total) {
@@ -1499,17 +1530,73 @@
             if (id) collectionItemIds.add(id);
           }
         }
-        items.push(...page.items);
+        let favoriteItems = page.items;
+        let favoriteIds = pageIds;
+        let favoriteLimitReached = false;
+        if (kind === "favorites" && favoritesCandidateLimit > 0) {
+          // A page can contain more IDs than the remaining trial allowance.
+          // Validate the whole response above, but only retain the first N
+          // unique Saved IDs for selection, confirmation and removal.
+          favoriteItems = [];
+          favoriteIds = [];
+          for (let index = 0; index < page.items.length; index += 1) {
+            const id = pageIds[index];
+            if (savedIds.size >= favoritesCandidateLimit) {
+              favoriteLimitReached = page.hasMore || pageIds.slice(index).some(
+                (candidate) => candidate && !savedIds.has(candidate)
+              );
+              break;
+            }
+            if (id && !savedIds.has(id)) {
+              savedIds.add(id);
+              favoriteItems.push(page.items[index]);
+              favoriteIds.push(id);
+            }
+          }
+          if (!favoriteLimitReached && savedIds.size >= favoritesCandidateLimit && page.hasMore) {
+            favoriteLimitReached = true;
+          }
+        }
+        items.push(...favoriteItems);
         pages += 1;
         if (kind === "favorites") {
-          for (const id of pageIds) {
-            if (id) savedIds.add(id);
+          if (favoritesCandidateLimit === 0) {
+            for (const id of pageIds) {
+              if (id) savedIds.add(id);
+            }
           }
           summary.favoritesPages = pages;
           summary.favorites = savedIds.size;
           if (page.total) summary.favoritesTotal = page.total;
         }
-        if (settings.onProgress) settings.onProgress({ kind, pages, count: items.length });
+        if (kind === "favorites" && settings.onFavoritesPage) {
+          await settings.onFavoritesPage({
+            ids: favoriteIds.filter(Boolean),
+            savedIds: Array.from(savedIds),
+            collectionIds: Array.from(collectionIds),
+            collectionUnionIds: Array.from(collectionItemIds),
+            collectionErrors: errors.map((error) => ({
+              code: error.code || "CAPTURE_ERROR",
+              message: error.message || "Ошибка сбора коллекций"
+            })),
+            pages,
+            hasMore: page.hasMore,
+            cursor: page.cursor,
+            total: page.total || total
+          });
+        }
+        if (kind === "favorites" && favoriteLimitReached) {
+          // The trial is bounded by Saved API IDs before the collection
+          // filter, exactly as the streaming selector does.
+          summary.favoritesLimitReached = true;
+          return { items, pages, total, limitReached: true };
+        }
+        if (settings.onProgress) settings.onProgress({
+          kind,
+          pages,
+          count: items.length,
+          streaming: kind === "favorites" && Boolean(settings.onFavoritesPage)
+        });
         if (!page.hasMore) return { items, pages, total };
         if (!page.cursor || seenCursors.has(page.cursor)) {
           throw new CaptureError("TikTok вернул повторяющийся курсор", "CURSOR_LOOP");
@@ -1607,13 +1694,13 @@
       const ids = readIds(page.items);
       for (const id of ids) savedIds.add(id);
       summary.favorites = savedIds.size;
-      // The total is a completeness check in both modes. A non-strict
-      // capture may still return partial diagnostics, but it must never call
-      // a short favorites walk complete merely because hasMore became false.
-      if (page.total && page.total !== String(ids.size)) {
+      summary.favoritesStopped = page.stopped === true;
+      // A bounded quick test or a stopped streaming worker is intentionally
+      // partial; do not turn its cursor/total into a second enumeration error.
+      if (!page.stopped && !page.limitReached && page.total && page.total !== String(ids.size)) {
         throw new CaptureError(`Список избранного прочитан неполностью: получено ${ids.size} из ${page.total}`, "INCOMPLETE_FAVORITES");
       }
-      summary.favoritesComplete = true;
+      summary.favoritesComplete = !page.stopped && !page.limitReached;
     } catch (error) {
       if (strict && (!bestEffort || !favoritesOnly || !isBestEffortFavoritesError(error))) {
         throw error;
@@ -1621,7 +1708,8 @@
       errors.push(error);
     }
 
-    const complete = errors.length === 0;
+    const complete = errors.length === 0 && !summary.favoritesLimitReached && !summary.favoritesStopped;
+    const boundedQuick = summary.favoritesLimitReached && errors.length === 0 && !summary.favoritesStopped;
     return {
       complete,
       ...summary,
@@ -1629,7 +1717,7 @@
       collectionIds: Array.from(collectionIds),
       collectionItemIds: Array.from(collectionItemIds),
       collectionUnionIds: Array.from(collectionItemIds),
-      idsToUnsave: complete || bestEffort
+      idsToUnsave: complete || bestEffort || boundedQuick
         ? (favoritesOnly ? Array.from(savedIds) : selectIdsOutsideCollections(savedIds, collectionItemIds))
         : [],
       errors: errors.map((error) => ({
@@ -1645,15 +1733,34 @@
     // need the old fail-closed behavior can pass bestEffort:false.
     const bestEffort = settings.bestEffort !== false;
     const favoritesOnly = settings.favoritesOnly === true;
-    const result = await collectLists({ ...settings, strict: true, bestEffort, favoritesOnly });
-    if (!result.complete && !bestEffort) {
+    const quickLimit = normalizeRemovalCount(settings.removeLast);
+    if (quickLimit > 0 &&
+        (normalizeRemovalCount(settings.keepFirst) > 0 || normalizeRemovalCount(settings.keepLast) > 0)) {
+      throw new CaptureError("В пробном режиме оба диапазона оставляемых постов должны быть равны нулю", "INVALID_RANGE");
+    }
+    const result = await collectLists({
+      ...settings,
+      strict: true,
+      bestEffort,
+      favoritesOnly,
+      favoritesCandidateLimit: settings.favoritesCandidateLimit || quickLimit
+    });
+    const boundedQuick = result.favoritesLimitReached && result.errors.length === 0 && !result.favoritesStopped;
+    if (!result.complete && !bestEffort && !boundedQuick) {
       throw new CaptureError("Полный union коллекций не получен; удаление запрещено", "INCOMPLETE_ENUMERATION");
     }
+    const selection = {
+      removeLast: quickLimit,
+      keepFirst: normalizeRemovalCount(settings.keepFirst),
+      keepLast: normalizeRemovalCount(settings.keepLast)
+    };
+    const selectedSavedIds = selectIdsForRemoval(result.savedIds, selection);
     return {
       ...result,
+      ...selection,
       idsToUnsave: favoritesOnly
-        ? result.savedIds.slice()
-        : selectIdsOutsideCollections(result.savedIds, result.collectionItemIds)
+        ? selectedSavedIds
+        : selectIdsOutsideCollections(selectedSavedIds, result.collectionItemIds)
     };
   }
 
@@ -1766,8 +1873,291 @@
     return validateUnsaveResponse(payload, response.headers);
   }
 
+  async function removeStreaming(options, context) {
+    const settings = options || {};
+    const fetchImpl = settings.fetchImpl || ((...args) => globalThis.fetch(...args));
+    const favoritesOnly = settings.favoritesOnly === true;
+    const quickLimit = normalizeRemovalCount(settings.removeLast);
+    if (normalizeRemovalCount(settings.keepFirst) > 0 || normalizeRemovalCount(settings.keepLast) > 0) {
+      throw new CaptureError("Retention требует полного списка; используйте обычный removal", "INVALID_RANGE");
+    }
+    if (!context) {
+      context = settings.context ? { ...settings.context } : extractContext(
+        settings.document || (typeof document !== "undefined" ? document : null),
+        settings.cookieString,
+        { location: settings.location }
+      );
+    } else {
+      context = { ...context };
+    }
+    if (!context.csrfToken) {
+      context.csrfToken = readCookie("tt_csrf_token", settings.cookieString) ||
+        readCookie("csrftoken", settings.cookieString);
+    }
+    const delayMs = settings.delayMs === undefined ? 500 : Number(settings.delayMs);
+    if (!Number.isFinite(delayMs) || delayMs < 0) {
+      throw new CaptureError("Некорректная пауза между удалениями", "INVALID_DELAY");
+    }
+    const boundedDelay = Math.min(60000, Math.round(delayMs));
+    const sleepImpl = settings.sleepImpl || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    const now = settings.now || Date.now;
+    const externalSignal = settings.signal;
+    const controller = new AbortController();
+    const requestSettings = { ...settings, context, signal: controller.signal };
+    const queue = [];
+    const scheduledIds = new Set();
+    let worker = null;
+    let terminalError = null;
+    let stopped = false;
+    let indexingDone = false;
+    let wakeWorker = null;
+    const queueWaiters = new Set();
+    let confirmed = false;
+    let confirmationPromise = null;
+    let unsaved = 0;
+    let scheduled = 0;
+    let lastRequestAt = null;
+    let latestEnumeration = null;
+
+    const assertCurrentProfile = () => {
+      if (settings.location) assertOwnProfile(context, settings.location);
+    };
+    const cancelledError = () => new CaptureError("Удаление отменено", "CANCELLED");
+    const wake = () => {
+      if (!wakeWorker) return;
+      const resolve = wakeWorker;
+      wakeWorker = null;
+      resolve();
+    };
+    const notifyQueueWaiters = () => {
+      for (const resolve of queueWaiters) resolve();
+      queueWaiters.clear();
+    };
+    const fail = (error) => {
+      if (!terminalError) terminalError = error || new CaptureError("Неизвестная ошибка удаления", "CAPTURE_ERROR");
+      stopped = true;
+      indexingDone = true;
+      queue.length = 0;
+      wake();
+      notifyQueueWaiters();
+      if (!controller.signal.aborted) controller.abort();
+    };
+    const onExternalAbort = () => fail(cancelledError());
+    if (externalSignal && externalSignal.aborted) onExternalAbort();
+    else if (externalSignal && typeof externalSignal.addEventListener === "function") {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const notify = (update) => {
+      if (typeof settings.onProgress !== "function") return;
+      try { settings.onProgress(update); } catch (_) { /* diagnostics are not an API operation */ }
+    };
+    const attachProgress = (error) => {
+      if (error && (typeof error === "object" || typeof error === "function")) {
+        error.unsaved = unsaved;
+        error.remaining = Math.max(0, scheduled - unsaved);
+        error.indexed = latestEnumeration ? latestEnumeration.savedIds.length : 0;
+        error.total = latestEnumeration ? latestEnumeration.savedIds.length : 0;
+      }
+      return error;
+    };
+    const pace = async () => {
+      if (lastRequestAt !== null && boundedDelay > 0) {
+        const wait = Math.max(0, boundedDelay - (now() - lastRequestAt));
+        if (wait > 0) await sleepImpl(wait);
+      }
+    };
+
+    function startWorker() {
+      if (worker || stopped) return worker;
+      // Keep one worker alive while favorites is being indexed. A worker that
+      // exits whenever the queue is momentarily empty would strand IDs from a
+      // later page: schedule() would see the old, already-resolved promise.
+      worker = (async () => {
+        while (!stopped) {
+          if (queue.length === 0) {
+            if (indexingDone) return;
+            await new Promise((resolve) => { wakeWorker = resolve; });
+            wakeWorker = null;
+            continue;
+          }
+          assertCurrentProfile();
+          if (externalSignal && externalSignal.aborted) throw cancelledError();
+          const id = queue.shift();
+          notifyQueueWaiters();
+          await pace();
+          assertCurrentProfile();
+          if (externalSignal && externalSignal.aborted) throw cancelledError();
+          if (stopped) return;
+          lastRequestAt = now();
+          await postUnsave(fetchImpl, context, id, requestSettings);
+          unsaved += 1;
+          notify({
+            stage: "unsaving",
+            current: unsaved,
+            total: scheduled,
+            unsaved,
+            remaining: Math.max(0, scheduled - unsaved),
+            indexed: latestEnumeration ? latestEnumeration.savedIds.length : 0
+          });
+        }
+      })().catch((error) => fail(error));
+      return worker;
+    }
+
+    function schedule(ids) {
+      if (stopped || terminalError) return;
+      for (const id of ids) {
+        if (scheduledIds.has(id)) continue;
+        scheduledIds.add(id);
+        queue.push(id);
+        scheduled += 1;
+      }
+      if (queue.length > 0) {
+        startWorker();
+        wake();
+      }
+    }
+
+    async function waitForQueueDrain() {
+      while (!stopped && queue.length > 100) {
+        await new Promise((resolve) => queueWaiters.add(resolve));
+      }
+    }
+
+    function enumerationFor(update, ids) {
+      const collectionErrors = update.collectionErrors || [];
+      return {
+        complete: false,
+        partial: true,
+        streaming: true,
+        indexing: true,
+        favoritesPages: update.pages,
+        favorites: update.savedIds.length,
+        favoritesTotal: update.total || "",
+        favoritesComplete: false,
+        savedIds: update.savedIds.slice(),
+        collectionUnionIds: update.collectionUnionIds.slice(),
+        collectionItemIds: update.collectionUnionIds.slice(),
+        collectionIds: (update.collectionIds || []).slice(),
+        collectionComplete: collectionErrors.length === 0,
+        idsToUnsave: ids.slice(),
+        errors: collectionErrors.slice(),
+        removeLast: quickLimit,
+        keepFirst: 0,
+        keepLast: 0,
+        limit: quickLimit,
+        bounded: quickLimit > 0,
+        mode: quickLimit > 0 ? "recent" : "ranges"
+      };
+    }
+
+    async function ensureConfirmed(update, ids) {
+      if (confirmed || ids.length === 0 || terminalError) return;
+      if (!confirmationPromise) {
+        confirmationPromise = (async () => {
+          const enumeration = enumerationFor(update, ids);
+          let approved = settings.confirm;
+          if (typeof approved === "function") approved = await approved(enumeration);
+          assertCurrentProfile();
+          if (externalSignal && externalSignal.aborted) throw cancelledError();
+          if (approved !== true) {
+            throw new CaptureError("Подтверждение удаления не получено; ничего не удалено", "CONFIRMATION_REQUIRED");
+          }
+          confirmed = true;
+        })();
+      }
+      await confirmationPromise;
+    }
+
+    async function onFavoritesPage(update) {
+      if (stopped || terminalError) return;
+      latestEnumeration = update;
+      // Quick mode is bounded by the first N Saved API IDs, before the
+      // collection filter. Thus a trial can never drift into later pages.
+      const saved = quickLimit > 0 ? update.savedIds.slice(0, quickLimit) : update.savedIds;
+      const ids = favoritesOnly
+        ? saved
+        : saved.filter((id) => !update.collectionUnionIds.includes(id));
+      // A trial confirms the actual bounded selection, not a smaller first
+      // page. Until enough Saved IDs (or the terminal page) are available,
+      // keep indexing without sending a POST.
+      if (quickLimit > 0 && update.savedIds.length < quickLimit && update.hasMore) return;
+      await ensureConfirmed(update, ids);
+      if (stopped || terminalError) return;
+      schedule(ids);
+      // Keep memory bounded if POST is much slower than GET. The first page
+      // still overlaps with the next GET; only a large backlog applies
+      // backpressure. Wait for queue space, not for the whole worker: the
+      // persistent worker intentionally remains alive between GET pages.
+      if (queue.length > 100) await waitForQueueDrain();
+    }
+
+    try {
+      const enumeration = await collectLists({
+        ...requestSettings,
+        strict: true,
+        bestEffort: settings.bestEffort !== false,
+        favoritesOnly,
+        favoritesCandidateLimit: quickLimit,
+        onFavoritesPage
+      });
+      latestEnumeration = {
+        ...enumeration,
+        collectionErrors: enumeration.errors || []
+      };
+      indexingDone = true;
+      wake();
+      notifyQueueWaiters();
+      await worker;
+      if (terminalError) throw terminalError;
+      if (scheduled !== unsaved || queue.length > 0) {
+        throw new CaptureError("Не все подтверждённые удаления завершены", "INCOMPLETE_REMOVAL");
+      }
+      if (enumeration.favoritesStopped && !quickLimit) {
+        throw new CaptureError("Индексирование прервано; удаление остановлено", "INCOMPLETE_ENUMERATION");
+      }
+      const ids = Array.from(scheduledIds);
+      const result = {
+        ...enumeration,
+        complete: enumeration.complete === true,
+        partial: enumeration.complete !== true,
+        streaming: true,
+        indexing: false,
+        idsToUnsave: ids,
+        removeLast: quickLimit,
+        keepFirst: 0,
+        keepLast: 0,
+        mode: quickLimit > 0 ? "recent" : "ranges",
+        limit: quickLimit || 0,
+        unsaved,
+        skipped: 0,
+        remaining: Math.max(0, scheduled - unsaved),
+        remove: ids.length,
+        kept: Math.max(0, enumeration.savedIds.length - ids.length),
+        total: enumeration.savedIds.length
+      };
+      notify({ stage: "selected", total: result.total, remove: result.remove, kept: result.kept });
+      return result;
+    } catch (error) {
+      if (!terminalError) fail(error);
+      await worker;
+      throw attachProgress(terminalError || error);
+    } finally {
+      if (externalSignal && typeof externalSignal.removeEventListener === "function") {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  }
+
   async function removeOutsideCollections(options) {
     const settings = options || {};
+    const quickLimit = normalizeRemovalCount(settings.removeLast);
+    const keepFirst = normalizeRemovalCount(settings.keepFirst);
+    const keepLast = normalizeRemovalCount(settings.keepLast);
+    if (quickLimit > 0 && (keepFirst > 0 || keepLast > 0)) {
+      throw new CaptureError("В пробном режиме оба диапазона оставляемых постов должны быть равны нулю", "INVALID_RANGE");
+    }
     const fetchImpl = settings.fetchImpl || ((...args) => globalThis.fetch(...args));
     const context = settings.context ? { ...settings.context } : extractContext(
       settings.document || (typeof document !== "undefined" ? document : null),
@@ -1782,20 +2172,40 @@
       if (settings.location) assertOwnProfile(context, settings.location);
     };
 
+    // The UI opts into streaming explicitly. Quick mode is always bounded and
+    // streaming; retention needs the complete list before ranges are selected.
+    if (quickLimit > 0 ||
+        (settings.bestEffort !== false && settings.stream === true && keepFirst === 0 && keepLast === 0)) {
+      return removeStreaming({ ...settings, context, removeLast: quickLimit }, context);
+    }
+
     // This completes the GET walk before confirmation and before the first
     // POST. Best-effort mode may use partial collection data, and delete-all
     // may use favorites IDs returned before a structural enumeration error.
     // No POST is sent until the user has explicitly confirmed that risk.
     const enumeration = await enumerateForUnsave({ ...settings, context });
     assertCurrentProfile();
-    const ids = enumeration.idsToUnsave.slice();
+    const selection = { removeLast: quickLimit, keepFirst, keepLast };
+    const selectedSavedIds = selectIdsForRemoval(enumeration.savedIds, selection);
+    const ids = settings.favoritesOnly
+      ? selectedSavedIds
+      : selectIdsOutsideCollections(selectedSavedIds, enumeration.collectionItemIds);
+    const selectedEnumeration = {
+      ...enumeration,
+      ...selection,
+      mode: quickLimit > 0 ? "recent" : "ranges",
+      idsToUnsave: ids.slice(),
+      total: enumeration.savedIds.length,
+      remove: ids.length,
+      kept: Math.max(0, enumeration.savedIds.length - ids.length)
+    };
     if (ids.length === 0) {
-      return { ...enumeration, unsaved: 0, skipped: 0, remaining: 0 };
+      return { ...selectedEnumeration, unsaved: 0, skipped: 0, remaining: 0 };
     }
 
     let approved = settings.confirm;
     if (typeof approved === "function") {
-      approved = await approved({ ...enumeration, idsToUnsave: ids.slice() });
+      approved = await approved(selectedEnumeration);
     }
     assertCurrentProfile();
     if (approved !== true) {
@@ -1849,7 +2259,7 @@
       throw error;
     }
 
-    return { ...enumeration, unsaved, skipped: 0, remaining: 0 };
+    return { ...selectedEnumeration, unsaved, skipped: 0, remaining: 0 };
   }
 
   async function removeAllFavorites(options) {
@@ -1888,9 +2298,14 @@
     enumerateForUnsave,
     removeOutsideCollections,
     removeAllFavorites,
+    removeStreaming,
     selectIdsOutsideCollections,
+    selectIdsToUnsave,
+    selectIdsForRemoval,
+    normalizeRemovalCount,
     strictItemId,
     strictCollectionId,
-    normalizePageSize
+    normalizePageSize,
+    MAX_REMOVAL_COUNT
   };
 });

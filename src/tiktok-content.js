@@ -6,9 +6,11 @@
   globalThis.__unsaverTikTokCaptureLoaded = true;
 
   const PANEL_ID = "unsaver-tiktok-capture-panel";
+  const SETTINGS_MESSAGE = "unsaver-tiktok-settings";
   const recorder = new Core.CaptureRecorder({ enabled: false });
   const state = {
     busy: false,
+    starting: false,
     complete: false,
     requireRemoval: true,
     requireCollections: true,
@@ -16,7 +18,12 @@
     lastResult: null,
     controller: null,
     panel: null,
-    dismissedPath: ""
+    dismissedPath: "",
+    settings: { keepFirst: 0, keepLast: 0, removeLast: 0 },
+    settingsReady: null,
+    settingsReadyTimer: null,
+    resolveSettingsReady: null,
+    settingsReadyPending: false
   };
 
   function element(tag, text, className) {
@@ -24,6 +31,130 @@
     if (text !== undefined) node.textContent = text;
     if (className) node.className = className;
     return node;
+  }
+
+  function updatePanelInputs() {
+    if (!state.panel) return;
+    state.panel.keepFirstInput.value = String(state.settings.keepFirst);
+    state.panel.keepLastInput.value = String(state.settings.keepLast);
+    state.panel.removeLastInput.value = String(state.settings.removeLast);
+  }
+
+  function readCountInput(input, label) {
+    const raw = String(input.value).trim();
+    const value = Number(raw);
+    if (!raw || !Number.isInteger(value) || value < 0 || value > Core.MAX_REMOVAL_COUNT) {
+      throw new Error(`${label}: укажите целое число от 0 до ${Core.MAX_REMOVAL_COUNT}`);
+    }
+    return value;
+  }
+
+  function readPanelSettings() {
+    if (!state.panel) return { ...state.settings };
+    try {
+      const settings = {
+        keepFirst: readCountInput(state.panel.keepFirstInput, "TikTok keepFirst"),
+        keepLast: readCountInput(state.panel.keepLastInput, "TikTok keepLast"),
+        removeLast: readCountInput(state.panel.removeLastInput, "TikTok пробный режим")
+      };
+      if (settings.removeLast > 0 && (settings.keepFirst > 0 || settings.keepLast > 0)) {
+        throw new Error("Для TikTok пробного режима оба диапазона оставляемых постов должны быть 0");
+      }
+      state.settings = settings;
+      return { ...settings };
+    } catch (error) {
+      setStatus(error.message, true);
+      return null;
+    }
+  }
+
+  function postSettingsMessage(message) {
+    try {
+      const origin = typeof location !== "undefined" && location.origin && location.origin !== "null"
+        ? location.origin
+        : "*";
+      window.postMessage({ source: SETTINGS_MESSAGE, ...message }, origin);
+    } catch (_) {
+      // The isolated-world bridge is optional; panel-local settings still work.
+    }
+  }
+
+  function finishSettingsLoad() {
+    if (!state.settingsReadyPending) return;
+    state.settingsReadyPending = false;
+    if (state.settingsReadyTimer) clearTimeout(state.settingsReadyTimer);
+    state.settingsReadyTimer = null;
+    const resolve = state.resolveSettingsReady;
+    state.resolveSettingsReady = null;
+    if (resolve) resolve();
+  }
+
+  function normalizeSettings(values) {
+    if (!values || typeof values !== "object") return null;
+    const settings = {};
+    for (const [key, storedKey] of [
+      ["keepFirst", "tiktokKeepFirst"],
+      ["keepLast", "tiktokKeepLast"],
+      ["removeLast", "tiktokRemoveLast"]
+    ]) {
+      const value = Number(values[storedKey]);
+      if (!Number.isInteger(value) || value < 0) return null;
+      settings[key] = Math.min(Core.MAX_REMOVAL_COUNT, value);
+    }
+    return settings;
+  }
+
+  function applyStoredSettings(values) {
+    const settings = normalizeSettings(values);
+    if (!settings || state.busy) return false;
+    state.settings = settings;
+    updatePanelInputs();
+    return true;
+  }
+
+  function handleSettingsMessage(event) {
+    if (event.origin && event.origin !== location.origin) return;
+    const data = event.data;
+    if (!data || data.source !== SETTINGS_MESSAGE || data.kind !== "settings") return;
+    if (applyStoredSettings(data.settings)) finishSettingsLoad();
+  }
+
+  function persistSettings() {
+    const settings = {
+      tiktokKeepFirst: state.settings.keepFirst,
+      tiktokKeepLast: state.settings.keepLast,
+      tiktokRemoveLast: state.settings.removeLast
+    };
+    if (globalThis.chrome && chrome.storage && chrome.storage.local) {
+      try {
+        const result = chrome.storage.local.set(settings);
+        if (result && result.catch) result.catch(() => {});
+      } catch (_) {
+        // Keep the in-memory panel value if storage is temporarily unavailable.
+      }
+      return;
+    }
+    postSettingsMessage({ kind: "save", settings });
+  }
+
+  async function loadSettings() {
+    if (globalThis.chrome && chrome.storage && chrome.storage.local) {
+      try {
+        const stored = await chrome.storage.local.get({
+          tiktokKeepFirst: 0,
+          tiktokKeepLast: 0,
+          tiktokRemoveLast: 0
+        });
+        applyStoredSettings(stored);
+      } catch (_) {
+        // Defaults remain usable if storage is temporarily unavailable.
+      }
+      finishSettingsLoad();
+      return;
+    }
+    // MAIN-world content scripts do not expose chrome.storage. The companion
+    // isolated script answers this request and pushes later storage changes.
+    postSettingsMessage({ kind: "request" });
   }
 
   function setStatus(text, isError) {
@@ -34,11 +165,15 @@
 
   function updateButtons() {
     if (!state.panel) return;
-    state.panel.downloadButton.disabled = recorder.entries.length === 0;
-    state.panel.startButton.disabled = state.busy;
-    state.panel.manualButton.disabled = state.busy;
-    state.panel.deleteButton.disabled = state.busy;
-    state.panel.deleteAllButton.disabled = state.busy;
+    const locked = state.busy || state.starting;
+    state.panel.downloadButton.disabled = state.starting || recorder.entries.length === 0;
+    state.panel.startButton.disabled = locked;
+    state.panel.manualButton.disabled = locked;
+    state.panel.deleteButton.disabled = locked;
+    state.panel.deleteAllButton.disabled = locked;
+    for (const input of [state.panel.keepFirstInput, state.panel.keepLastInput, state.panel.removeLastInput]) {
+      input.disabled = locked;
+    }
   }
 
   function requestUrl(input, init) {
@@ -265,6 +400,18 @@
     return button;
   }
 
+  function makeNumberInput(id, value) {
+    const input = element("input", undefined, "unsaver-tiktok-count-input");
+    input.id = id;
+    input.type = "number";
+    input.min = "0";
+    input.max = String(Core.MAX_REMOVAL_COUNT);
+    input.step = "1";
+    input.value = String(value);
+    input.inputMode = "numeric";
+    return input;
+  }
+
   function removePanel() {
     if (state.panel && state.panel.host) state.panel.host.remove();
     state.panel = null;
@@ -282,6 +429,33 @@
       element("strong", "Unsaver", "unsaver-tiktok-title"),
       element("span", "TikTok · сбор ответов", "unsaver-tiktok-subtitle")
     );
+
+    const keepSettings = element("div", undefined, "unsaver-tiktok-keep-settings");
+    keepSettings.append(element("span", "TikTok: оставить в Saved", "unsaver-tiktok-keep-title"));
+    const keepFirstLabel = element("label", "keepFirst — конец Saved API", "unsaver-tiktok-count-label");
+    keepFirstLabel.htmlFor = "unsaver-tiktok-keep-first";
+    const keepFirstInput = makeNumberInput("unsaver-tiktok-keep-first", state.settings.keepFirst);
+    const keepFirstRow = element("div", undefined, "unsaver-tiktok-count-row");
+    keepFirstRow.append(keepFirstLabel, keepFirstInput);
+    const keepLastLabel = element("label", "keepLast — начало Saved API", "unsaver-tiktok-count-label");
+    keepLastLabel.htmlFor = "unsaver-tiktok-keep-last";
+    const keepLastInput = makeNumberInput("unsaver-tiktok-keep-last", state.settings.keepLast);
+    const keepLastRow = element("div", undefined, "unsaver-tiktok-count-row");
+    keepLastRow.append(keepLastLabel, keepLastInput);
+    keepSettings.append(keepFirstRow, keepLastRow);
+
+    const quickSettings = element("div", undefined, "unsaver-tiktok-quick-settings");
+    const quickLabel = element("label", "Пробный режим: удалить только первые", "unsaver-tiktok-count-label");
+    quickLabel.htmlFor = "unsaver-tiktok-remove-last";
+    const removeLastInput = makeNumberInput("unsaver-tiktok-remove-last", state.settings.removeLast);
+    const quickRow = element("div", undefined, "unsaver-tiktok-count-row");
+    quickRow.append(quickLabel, removeLastInput);
+    quickSettings.append(quickRow);
+    quickSettings.append(element(
+      "p",
+      "0 — обычный режим. Например, 5 ограничит запуск пятью первыми ID в порядке Saved API. Для пробного режима оба диапазона должны быть 0.",
+      "unsaver-tiktok-note"
+    ));
 
     const status = element(
       "p",
@@ -306,7 +480,8 @@
       "Откройте свой профиль TikTok, не чужой.",
       "Нажмите «Собрать списки» и подождите: расширение само проходит все страницы favorites и коллекций. Ручной скролл не нужен. Кнопка делает только GET-запросы и не удаляет посты.",
       "«Ручная запись» доступна только как запасной вариант при явной ошибке TikTok. Если automatic-сбор неполный, JSON останется с complete:false; не выдавайте его за полный.",
-      "«Удалить всё (кроме коллекций)» исключает известные ID из коллекций. Если сбор коллекций неполный или TikTok вернул ошибку при их чтении, расширение пропустит проблему и продолжит best-effort удаление; непроверенные видео могут быть удалены даже если они в коллекции.",
+      "«Удалить всё (кроме коллекций)» исключает известные ID из коллекций. При разрешённой best-effort ошибке чтения коллекций непроверенные видео могут быть удалены даже если они в коллекции; другое предупреждение требует подтверждения.",
+      "При обычном удалении favorites индексируются страница за страницей, а подтверждённые POST отправляются сразу, без ожидания всего списка. Пробный режим останавливает индексирование после нужного числа ID; диапазоны оставляемых постов применяются к полному списку.",
       "«Удалить вообще всё» читает только favorites и удаляет все полученные saved ID без запросов к коллекциям и без их исключения. Если список неполный, будет отдельное предупреждение: непрочитанные посты могут остаться. Оба действия требуют подтверждения; неудачный POST останавливает следующие удаления без повтора.",
       "Нажмите «Скачать JSON» и пришлите полученный файл. Cookie и токены в него не попадут."
     ]) {
@@ -319,19 +494,37 @@
       "unsaver-tiktok-note"
     );
 
-    box.append(header, status, actions, instructions, note);
+    box.append(header, keepSettings, quickSettings, status, actions, instructions, note);
     host.append(box);
     document.body.append(host);
-    state.panel = { host, status, startButton, deleteButton, deleteAllButton, manualButton, downloadButton, hideButton };
+    state.panel = {
+      host,
+      status,
+      startButton,
+      deleteButton,
+      deleteAllButton,
+      manualButton,
+      downloadButton,
+      hideButton,
+      keepFirstInput,
+      keepLastInput,
+      removeLastInput
+    };
     updateButtons();
+    updatePanelInputs();
 
     startButton.addEventListener("click", startAutomatic);
     deleteButton.addEventListener("click", () => startRemoval("outside"));
     deleteAllButton.addEventListener("click", () => startRemoval("all"));
     manualButton.addEventListener("click", startManual);
     downloadButton.addEventListener("click", downloadReport);
+    for (const input of [keepFirstInput, keepLastInput, removeLastInput]) {
+      input.addEventListener("change", () => {
+        if (readPanelSettings()) persistSettings();
+      });
+    }
     hideButton.addEventListener("click", () => {
-      if (state.busy) {
+      if (state.busy || state.starting) {
         setStatus("Дождитесь текущего запроса или перезагрузите страницу.", true);
         return;
       }
@@ -340,8 +533,23 @@
     });
   }
 
+  async function waitForSettingsBeforeStart() {
+    if (state.busy || state.starting) return false;
+    state.starting = true;
+    updateButtons();
+    try {
+      if (state.settingsReady) {
+        try { await state.settingsReady; } catch (_) { /* use panel defaults */ }
+      }
+    } finally {
+      state.starting = false;
+      updateButtons();
+    }
+    return true;
+  }
+
   function startManual() {
-    if (state.busy) return;
+    if (state.busy || state.starting) return;
     if (state.controller) state.controller.abort();
     recorder.clear();
     recorder.enabled = true;
@@ -356,7 +564,9 @@
   }
 
   async function startAutomatic() {
-    if (state.busy) return;
+    if (state.busy || state.starting) return;
+    if (!(await waitForSettingsBeforeStart())) return;
+    if (state.busy || state.starting) return;
     if (state.controller) state.controller.abort();
     recorder.clear();
     recorder.enabled = true;
@@ -421,7 +631,11 @@
 
   async function startRemoval(mode) {
     const deleteAll = mode === "all";
-    if (state.busy) return;
+    if (state.busy || state.starting) return;
+    if (!(await waitForSettingsBeforeStart())) return;
+    if (state.busy || state.starting) return;
+    const removalSettings = readPanelSettings();
+    if (!removalSettings) return;
     if (state.controller) state.controller.abort();
     recorder.clear();
     recorder.enabled = true;
@@ -434,9 +648,15 @@
     state.busy = true;
     state.controller = new AbortController();
     const controller = state.controller;
-    setStatus(deleteAll
-      ? "Собираю только избранное. Коллекции не проверяются; все полученные saved ID будут удалены после подтверждения."
-      : "Сначала проверяю коллекции и избранное. POST будет отправлен только после подтверждения; ошибки сбора будут пропущены в best-effort режиме.");
+    const quick = removalSettings.removeLast > 0;
+    const retention = removalSettings.keepFirst > 0 || removalSettings.keepLast > 0;
+    setStatus(quick
+      ? `Пробный режим: индексирую не более ${removalSettings.removeLast} Saved ID. POST будет отправлен после подтверждения точного ограничения.`
+      : retention
+        ? "Собираю полный Saved-список для диапазонов оставляемых постов. POST будет отправлен только после подтверждения."
+        : deleteAll
+          ? "Индексирую только favorites и начну удаление сразу после подтверждения, не дожидаясь последних страниц. Коллекции не проверяются."
+          : "Сначала проверяю коллекции, затем индексирую favorites и начну удаление сразу после подтверждения.");
     updateButtons();
 
     try {
@@ -448,6 +668,10 @@
         location,
         signal: controller.signal,
         delayMs: 500,
+        stream: true,
+        keepFirst: removalSettings.keepFirst,
+        keepLast: removalSettings.keepLast,
+        removeLast: removalSettings.removeLast,
         onResponse: (entry) => {
           if (state.controller !== controller) return;
           recorder.add(entry);
@@ -459,20 +683,45 @@
             const label = update.kind === "collections"
               ? "коллекции"
               : (update.kind === "collectionItems" ? "содержимое коллекций" : "избранное");
-            setStatus(`Проверяю ${label}: страница ${update.pages}, элементов ${update.count}…`);
+            setStatus(update.streaming
+              ? `Индексирую ${label}: страница ${update.pages}, элементов ${update.count}; удаление идёт параллельно…`
+              : `Проверяю ${label}: страница ${update.pages}, элементов ${update.count}…`);
           } else if (update.stage === "unsaving") {
-            setStatus(`Подтверждено удалений: ${update.unsaved}; осталось ${update.remaining}…`);
+            setStatus(`Подтверждено удалений: ${update.unsaved}; в очереди/осталось ${update.remaining}${update.indexed ? `; проиндексировано ${update.indexed}` : ""}…`);
           }
         },
         confirm: async (enumeration) => {
           if (state.controller !== controller) return false;
           const count = enumeration.idsToUnsave.length;
+          if (enumeration.streaming === true) {
+            const quick = enumeration.removeLast > 0;
+            const collectionWarning = !deleteAll && (enumeration.collectionComplete === false ||
+              (enumeration.errors || []).length > 0);
+            const modeText = quick
+              ? `Пробный режим: лимит ${enumeration.removeLast} Saved ID; сейчас кандидатов: ${count}, проиндексировано Saved ID: ${enumeration.savedIds.length}. Индексирование остановится после достижения ограничения; остальной список не будет прочитан.`
+              : `Сейчас найдено кандидатов: ${count}; проиндексировано Saved ID: ${enumeration.savedIds.length}. Подтверждаете параллельный режим: по мере индексации следующих страниц будут удаляться все найденные кандидаты, а не только эти ${count}.`;
+            return window.confirm(
+              `${modeText}\n\n` +
+              (deleteAll
+                ? "Коллекции не проверяются, ID из коллекций не исключаются. Сами коллекции не удаляются.\n\n"
+                : "Известные ID из коллекций исключаются. " +
+                  (collectionWarning
+                    ? "Union коллекций неполный: некоторые видео могут быть удалены даже если они в коллекции.\n\n"
+                    : "Коллекции проверены до начала потокового favorites.\n\n")) +
+              (quick ? "" : "Если индексирование завершится неполным ответом TikTok, будут удалены только уже проиндексированные ID; непрочитанные посты могут остаться.\n\n") +
+              "Это изменит ваш аккаунт TikTok и не может быть отменено расширением. При неудачном или неопределённом POST следующие POST остановятся без автоматического повтора. Продолжить?"
+            );
+          }
+          const retentionText = (enumeration.keepFirst > 0 || enumeration.keepLast > 0)
+            ? `Диапазоны оставляемых постов: keepFirst (конец Saved API) ${enumeration.keepFirst || 0}, keepLast (начало Saved API) ${enumeration.keepLast || 0}.\n\n`
+            : "";
           if (deleteAll) {
             const incomplete = enumeration.complete !== true;
             const partialWarning = incomplete
               ? `Внимание: список избранного прочитан неполностью${enumeration.favoritesTotal ? ` (${enumeration.savedIds.length} из ${enumeration.favoritesTotal})` : ""}. Будут удалены только ${count} уже полученных saved ID; остальные посты могут остаться.\n\n`
               : "";
             return window.confirm(
+              retentionText +
               (incomplete
                 ? `Будут удалены все полученные saved ID: ${count}.\n\n`
                 : `Будут удалены ВСЕ сохранённые посты: ${count}.\n\n`) +
@@ -483,6 +732,7 @@
           }
           const incomplete = enumeration.complete !== true;
           return window.confirm(
+            retentionText +
             (incomplete
               ? "Сбор коллекций неполный. Best-effort обходит ошибку только после вашего подтверждения.\n\n"
               : "Полный union коллекций получен.\n\n") +
@@ -499,10 +749,14 @@
       if (state.controller !== controller) return;
       state.lastResult = result;
       const errors = result.errors || [];
-      const warnings = result.complete !== true || errors.length > 0;
+      const quickResult = result.removeLast > 0;
+      const warnings = errors.length > 0 || (!quickResult && result.complete !== true);
       state.complete = result.complete === true;
       state.errors = errors;
-      if (warnings) {
+      if (quickResult && errors.length === 0) {
+        const boundReached = result.favoritesLimitReached === true;
+        setStatus(`Пробный режим завершён: подтверждено удаление ${result.unsaved} из не более ${result.removeLast}. Индексировано ${result.total}; ${boundReached ? "остальные страницы не запрашивались после ограничения." : "достигнут конец доступного списка до ограничения."}`);
+      } else if (warnings) {
         setStatus(
           `Best-effort завершён с предупреждениями: подтверждено удаление ${result.unsaved}. ` +
           (deleteAll
@@ -512,12 +766,12 @@
         );
       } else if (result.unsaved === 0) {
         setStatus(deleteAll
-          ? "Избранное пусто; кандидатов для удаления нет. Ничего не удалено."
-          : "Полный сбор завершён; кандидатов для удаления нет. Ничего не удалено.");
+          ? `Кандидатов для удаления нет. Оставлено ${result.kept || 0}; ничего не удалено.`
+          : `Сбор завершён; кандидатов для удаления нет. Оставлено ${result.kept || 0}; ничего не удалено.`);
       } else {
         setStatus(deleteAll
-          ? `Готово: удалено ${result.unsaved} сохранённых постов. Коллекции не проверялись.`
-          : `Готово: подтверждено удаление ${result.unsaved} публикаций. Известные коллекционные посты не тронуты.`);
+          ? `Готово: удалено ${result.unsaved} сохранённых постов. Оставлено ${result.kept || 0}. Коллекции не проверялись.`
+          : `Готово: подтверждено удаление ${result.unsaved} публикаций. Оставлено ${result.kept || 0}. Известные коллекционные посты не тронуты.`);
       }
     } catch (error) {
       if (state.controller !== controller) return;
@@ -528,6 +782,8 @@
         setStatus("Удаление не подтверждено; POST не выполнялся.", true);
       } else if (code === "CANCELLED") {
         setStatus(`Остановлено. Подтверждено удалений: ${confirmed}.`, true);
+      } else if (code === "TIKTOK_STATUS" && error && String(error.apiStatus) === "10204") {
+        setStatus(`TikTok вернул 10204. Это не подтверждённое удаление; причина не установлена. Подтверждено удалений: ${confirmed}. Повторных POST не выполняется — скачайте JSON для проверки запроса.`, true);
       } else {
         setStatus(`Остановлено: ${error && error.message ? error.message : "неизвестная ошибка"}. Подтверждено удалений: ${confirmed}. Повторных POST не выполняется.`, true);
       }
@@ -579,11 +835,16 @@
     if (shouldShowPanel()) {
       state.dismissedPath = "";
       createPanel();
-    } else if (state.panel && !state.busy) {
+    } else if (state.panel && !state.busy && !state.starting) {
       removePanel();
     }
   }
 
+  window.addEventListener("message", handleSettingsMessage);
+  state.settingsReady = new Promise((resolve) => { state.resolveSettingsReady = resolve; });
+  state.settingsReadyPending = true;
+  state.settingsReadyTimer = setTimeout(finishSettingsLoad, 250);
+  loadSettings();
   installFetchHook();
   installXhrHook();
   syncPanel();

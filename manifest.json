@@ -26,6 +26,15 @@
         "https://www.tiktok.com/*"
       ],
       "js": [
+        "src/tiktok-settings.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.tiktok.com/*"
+      ],
+      "js": [
         "src/tiktok-capture-core.js",
         "src/tiktok-content.js"
       ],

@@ -1571,3 +1571,451 @@ test("Instagram and TikTok removals run concurrently with independent clients", 
   assert.equal(tiktokPosts, 1);
   assert.equal(instagram.cancelled, false);
 });
+
+test("TikTok retention uses API prefix/suffix and conservatively keeps overlapping ranges", () => {
+  const ids = ["1", "2", "3", "4", "5"];
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 0, 2), ["3", "4", "5"]);
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 2, 0), ["1", "2", "3"]);
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 2, 2), ["3"]);
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 3, 3), []);
+  assert.deepEqual(Core.selectIdsForRemoval(ids, { removeLast: 2 }), ["1", "2"]);
+});
+
+test("streaming TikTok removal overlaps the next GET with an in-flight POST", async () => {
+  const ids = ["1", "2", "3", "4"];
+  const events = [];
+  const posted = [];
+  let releaseFirstPost;
+  let markSecondGet;
+  let markFirstPost;
+  const firstPostGate = new Promise((resolve) => { releaseFirstPost = resolve; });
+  const secondGet = new Promise((resolve) => { markSecondGet = resolve; });
+  const firstPostStarted = new Promise((resolve) => { markFirstPost = resolve; });
+  const fetchImpl = async (url, options) => {
+    const parsed = new URL(url);
+    const method = options && options.method ? options.method : "GET";
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      const cursor = parsed.searchParams.get("cursor") || "0";
+      if (cursor === "0") {
+        events.push("get-1");
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: [{ id: ids[0] }, { id: ids[1] }],
+          cursor: "30",
+          hasMore: true,
+          total: "4"
+        });
+      }
+      events.push("get-2");
+      markSecondGet();
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: ids[2] }, { id: ids[3] }],
+        hasMore: false,
+        total: "4"
+      });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      const id = parsed.searchParams.get("itemId");
+      posted.push(id);
+      events.push(`post-${id}`);
+      if (id === ids[0]) {
+        markFirstPost();
+        await firstPostGate;
+      }
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${method} ${parsed.pathname}`);
+  };
+
+  const operation = Core.removeAllFavorites({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    stream: true,
+    delayMs: 0,
+    confirm: (enumeration) => {
+      assert.equal(enumeration.streaming, true);
+      assert.deepEqual(enumeration.idsToUnsave, ids.slice(0, 2));
+      return true;
+    }
+  });
+  await firstPostStarted;
+  await secondGet;
+  assert.deepEqual(events.slice(0, 3), ["get-1", "post-1", "get-2"]);
+  releaseFirstPost();
+  const result = await operation;
+  assert.equal(result.unsaved, 4);
+  assert.deepEqual(posted, ids);
+  assert.equal(result.complete, true);
+});
+
+test("streaming TikTok 10204 stops later POSTs without retry and reports zero confirmed", async () => {
+  const posted = [];
+  const fetchImpl = async (url, options) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      const cursor = parsed.searchParams.get("cursor") || "0";
+      if (cursor === "0") {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: [{ id: "1" }, { id: "2" }],
+          cursor: "30",
+          hasMore: true,
+          total: "3"
+        });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: "3" }],
+        hasMore: false,
+        total: "3"
+      });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 10204, status_code: 10204 });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  await assert.rejects(
+    () => Core.removeAllFavorites({
+      fetchImpl,
+      context: { ...CONTEXT, csrfToken: "test-csrf" },
+      stream: true,
+      confirm: true,
+      delayMs: 0,
+      getAttempts: 1
+    }),
+    (error) => {
+      assert.equal(error.code, "TIKTOK_STATUS");
+      assert.equal(String(error.apiStatus), "10204");
+      assert.equal(error.unsaved, 0);
+      return true;
+    }
+  );
+  assert.deepEqual(posted, ["1"]);
+});
+
+test("TikTok quick mode confirms and removes only the bounded first five IDs", async () => {
+  const ids = ["1", "2", "3", "4", "5", "6", "7"];
+  const favoritesCursors = [];
+  const posted = [];
+  let confirmedIds = null;
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      const cursor = parsed.searchParams.get("cursor") || "0";
+      favoritesCursors.push(cursor);
+      if (cursor === "0") {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: ids.slice(0, 3).map((id) => ({ id })),
+          cursor: "30",
+          hasMore: true,
+          total: "7"
+        });
+      }
+      if (cursor === "30") {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: ids.slice(3, 6).map((id) => ({ id })),
+          cursor: "60",
+          hasMore: true,
+          total: "7"
+        });
+      }
+      throw new Error("quick mode requested a page beyond its bound");
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  const result = await Core.removeAllFavorites({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    removeLast: 5,
+    delayMs: 0,
+    confirm: (enumeration) => {
+      confirmedIds = enumeration.idsToUnsave.slice();
+      return true;
+    }
+  });
+  assert.deepEqual(confirmedIds, ids.slice(0, 5));
+  assert.deepEqual(posted, ids.slice(0, 5));
+  assert.deepEqual(favoritesCursors, ["0", "30"]);
+  assert.equal(result.unsaved, 5);
+  assert.equal(result.favoritesPages, 2);
+  assert.equal(result.total, 5);
+  assert.deepEqual(result.savedIds, ids.slice(0, 5));
+  assert.equal(result.complete, false);
+});
+
+test("TikTok retention selects the full list and overlapping ranges delete nothing", async () => {
+  const ids = ["1", "2", "3", "4", "5"];
+  const makeFetch = (posted) => async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: ids.map((id) => ({ id })),
+        hasMore: false
+      });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  const posted = [];
+  const retained = await Core.removeAllFavorites({
+    fetchImpl: makeFetch(posted),
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    keepLast: 2,
+    stream: true,
+    delayMs: 0,
+    confirm: (enumeration) => {
+      assert.deepEqual(enumeration.idsToUnsave, ["3", "4", "5"]);
+      return true;
+    }
+  });
+  assert.equal(retained.unsaved, 3);
+  assert.equal(retained.kept, 2);
+  assert.deepEqual(posted, ["3", "4", "5"]);
+
+  const overlappingPosted = [];
+  const overlapping = await Core.removeAllFavorites({
+    fetchImpl: makeFetch(overlappingPosted),
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    keepFirst: 3,
+    keepLast: 3,
+    delayMs: 0,
+    confirm: () => { throw new Error("overlapping ranges must not request confirmation"); }
+  });
+  assert.equal(overlapping.unsaved, 0);
+  assert.equal(overlapping.kept, ids.length);
+  assert.deepEqual(overlappingPosted, []);
+});
+
+test("streaming TikTok removal still requires confirmation before the first POST", async () => {
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: "1" }],
+        hasMore: false
+      });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, { statusCode: 0 });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  await assert.rejects(
+    () => Core.removeAllFavorites({
+      fetchImpl,
+      context: CONTEXT,
+      stream: true,
+      confirm: false,
+      delayMs: 0
+    }),
+    (error) => error.code === "CONFIRMATION_REQUIRED"
+  );
+  assert.equal(posts, 0);
+});
+
+test("TikTok quick outside-collections mode stays bounded before collection filtering", async () => {
+  const collected = "2";
+  const favoritesCursors = [];
+  const posted = [];
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [{ collectionId: "7000000000000000001", total: "1" }],
+        hasMore: false
+      });
+    }
+    if (parsed.pathname === Core.COLLECTION_ITEMS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: collected }],
+        hasMore: false
+      });
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      const cursor = parsed.searchParams.get("cursor") || "0";
+      favoritesCursors.push(cursor);
+      if (cursor === "0") {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: [{ id: "1" }, { id: collected }, { id: "3" }],
+          cursor: "30",
+          hasMore: true,
+          total: "5"
+        });
+      }
+      if (cursor === "30") {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: [{ id: "4" }, { id: "5" }],
+          hasMore: false,
+          total: "5"
+        });
+      }
+      throw new Error("bounded outside-collections trial paged too far");
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  const result = await Core.removeOutsideCollections({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    removeLast: 3,
+    delayMs: 0,
+    confirm: (enumeration) => {
+      assert.deepEqual(enumeration.idsToUnsave, ["1", "3"]);
+      return true;
+    }
+  });
+  assert.deepEqual(favoritesCursors, ["0"]);
+  assert.deepEqual(posted, ["1", "3"]);
+  assert.equal(result.unsaved, 2);
+  assert.equal(result.complete, false);
+});
+
+test("streaming TikTok removal drains later pages after an earlier queue empties", async () => {
+  const ids = ["1", "2", "3"];
+  const posted = [];
+  const favoritesCursors = [];
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      const cursor = parsed.searchParams.get("cursor") || "0";
+      favoritesCursors.push(cursor);
+      if (cursor !== "0") await new Promise((resolve) => setTimeout(resolve, 15));
+      const index = cursor === "0" ? 0 : cursor === "30" ? 1 : 2;
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: ids[index] }],
+        cursor: index < 2 ? String((index + 1) * 30) : "",
+        hasMore: index < 2,
+        total: "3"
+      });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  const result = await Core.removeAllFavorites({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    stream: true,
+    delayMs: 0,
+    confirm: true,
+    getAttempts: 1
+  });
+  assert.deepEqual(favoritesCursors, ["0", "30", "60"]);
+  assert.deepEqual(posted, ids);
+  assert.equal(result.unsaved, 3);
+  assert.equal(result.remaining, 0);
+  assert.equal(result.complete, true);
+});
+
+test("TikTok trial trims excess IDs within a page and recognizes an exact terminal bound", async () => {
+  async function run(ids, limit) {
+    const posted = [];
+    const fetchImpl = async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === Core.FAVORITES_PATH) {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: ids.map((id) => ({ id })),
+          hasMore: false,
+          total: String(ids.length)
+        });
+      }
+      if (parsed.pathname === Core.UNSAVE_PATH) {
+        posted.push(parsed.searchParams.get("itemId"));
+        return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+      }
+      throw new Error(`unexpected ${parsed.pathname}`);
+    };
+    const result = await Core.removeAllFavorites({
+      fetchImpl,
+      context: { ...CONTEXT, csrfToken: "test-csrf" },
+      removeLast: limit,
+      delayMs: 0,
+      confirm: true,
+      getAttempts: 1
+    });
+    return { posted, result };
+  }
+
+  const excess = await run(["1", "2", "3", "4"], 2);
+  assert.deepEqual(excess.posted, ["1", "2"]);
+  assert.equal(excess.result.total, 2);
+  assert.equal(excess.result.favoritesLimitReached, true);
+  assert.equal(excess.result.complete, false);
+
+  const exact = await run(["1", "2"], 2);
+  assert.deepEqual(exact.posted, ["1", "2"]);
+  assert.equal(exact.result.total, 2);
+  assert.equal(exact.result.favoritesLimitReached, false);
+  assert.equal(exact.result.complete, true);
+});
+
+test("streaming TikTok cancellation wakes the worker and stops later POSTs", async () => {
+  const first = "1";
+  const second = "2";
+  const controller = new AbortController();
+  const posted = [];
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: first }, { id: second }],
+        hasMore: false,
+        total: "2"
+      });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  await assert.rejects(
+    () => Core.removeAllFavorites({
+      fetchImpl,
+      context: { ...CONTEXT, csrfToken: "test-csrf" },
+      stream: true,
+      signal: controller.signal,
+      confirm: true,
+      delayMs: 0,
+      onProgress: (update) => {
+        if (update.stage === "unsaving") controller.abort();
+      }
+    }),
+    (error) => {
+      assert.equal(error.code, "CANCELLED");
+      assert.equal(error.unsaved, 1);
+      assert.equal(error.remaining, 1);
+      return true;
+    }
+  );
+  assert.deepEqual(posted, [first]);
+});
