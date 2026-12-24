@@ -13,6 +13,7 @@
   let delayMs = Core.DEFAULT_DELAY_MS;
   let keepFirst = 0;
   let keepLast = 0;
+  let removeLast = 0;
   let panelDismissed = false;
   let lastPath = location.pathname;
   let settingsReady = null;
@@ -53,6 +54,7 @@
     if (!panel || running) return;
     panel.keepFirstInput.value = String(keepFirst);
     panel.keepLastInput.value = String(keepLast);
+    panel.removeLastInput.value = String(removeLast);
   }
 
   function readCountInput(input, label) {
@@ -65,13 +67,15 @@
   }
 
   function readPanelKeepSettings() {
-    if (!panel) return { keepFirst, keepLast };
+    if (!panel) return { keepFirst, keepLast, removeLast };
     try {
       const first = readCountInput(panel.keepFirstInput, "Первые");
       const last = readCountInput(panel.keepLastInput, "Последние");
+      const recent = readCountInput(panel.removeLastInput, "Быстрый тест");
       keepFirst = first;
       keepLast = last;
-      return { keepFirst, keepLast };
+      removeLast = recent;
+      return { keepFirst, keepLast, removeLast };
     } catch (error) {
       setStatus(error.message, true);
       return null;
@@ -81,7 +85,7 @@
   function persistKeepSettings() {
     if (!globalThis.chrome || !chrome.storage || !chrome.storage.local) return;
     try {
-      const result = chrome.storage.local.set({ keepFirst, keepLast });
+      const result = chrome.storage.local.set({ keepFirst, keepLast, removeLast });
       if (result && result.catch) result.catch(() => {});
     } catch (_) {
       // Settings still apply to this panel when storage is unavailable.
@@ -118,7 +122,8 @@
           delayMs,
           listDelayMs: Core.DEFAULT_LIST_DELAY_MS,
           keepFirst,
-          keepLast
+          keepLast,
+          removeLast
         }
       };
       const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
@@ -175,6 +180,16 @@
 
     keepSettings.append(firstRow, lastRow);
 
+    const quickSettings = makeElement("div", undefined, "unsaver-keep-settings unsaver-quick-settings");
+    const quickLabel = makeElement("label", "Быстрый тест: последние", "unsaver-count-label");
+    quickLabel.htmlFor = "unsaver-remove-last";
+    const recentInput = makeNumberInput("unsaver-remove-last", removeLast);
+    recentInput.placeholder = "5";
+    recentInput.title = "0 — обычный режим; 5 — удалить только до 5 последних сохранённых";
+    const quickRow = makeElement("div", undefined, "unsaver-count-row");
+    quickRow.append(quickLabel, recentInput);
+    quickSettings.append(quickRow);
+
     const status = makeElement("p", "Выберите, сколько публикаций оставить, и нажмите кнопку.", "unsaver-status");
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
@@ -195,11 +210,11 @@
 
     const note = makeElement(
       "p",
-      "0 — не оставлять. Порядок — как в списке Instagram. При пересечении диапазонов останутся все публикации. Пауза настраивается через значок расширения.",
+      "0 — не оставлять. Обычный режим использует диапазоны. Быстрый тест: 0 — выключено; 5 — только до 5 последних сохранённых (первые 5 в выдаче Instagram), без остальных страниц. Для быстрого теста «Первые» и «Последние» должны быть 0.",
       "unsaver-note"
     );
 
-    box.append(header, keepSettings, status, progress, actions, note);
+    box.append(header, keepSettings, quickSettings, status, progress, actions, note);
     host.append(box);
     document.body.append(host);
 
@@ -212,7 +227,8 @@
       hideButton,
       diagnosticsButton,
       keepFirstInput: firstInput,
-      keepLastInput: lastInput
+      keepLastInput: lastInput,
+      removeLastInput: recentInput
     };
 
     updateDiagnosticsButton();
@@ -223,6 +239,7 @@
     };
     firstInput.addEventListener("change", savePanelSettings);
     lastInput.addEventListener("change", savePanelSettings);
+    recentInput.addEventListener("change", savePanelSettings);
 
     diagnosticsButton.addEventListener("click", exportDiagnostics);
 
@@ -239,12 +256,21 @@
       if (running) return;
       const settings = readPanelKeepSettings();
       if (!settings) return;
+      const quickLimit = settings.removeLast;
+      const quick = quickLimit > 0;
+      if (quick && (keepFirst > 0 || keepLast > 0)) {
+        setStatus("Для быстрого теста установите «Первые» и «Последние» в 0.", true);
+        return;
+      }
 
       const confirmed = window.confirm(
-        "Будут удалены сохранённые публикации, кроме указанных диапазонов.\n\n" +
-        `Первые: ${keepFirst}; последние: ${keepLast} (0 — не оставлять).\n` +
-        "Если диапазоны пересекаются, останутся все публикации.\n\n" +
-        "Это не удалит оригинальные публикации. Расширение не сможет отменить массовое действие."
+        quick
+          ? `Быстрый тест: будут удалены только до ${quickLimit} последних сохранённых публикаций. Берутся первые ${quickLimit} элементов выдачи Instagram; остальной список не загружается.\n\n` +
+            "Это не удалит оригинальные публикации. Расширение не сможет отменить удаление."
+          : "Будут удалены сохранённые публикации, кроме указанных диапазонов.\n\n" +
+            `Первые: ${keepFirst}; последние: ${keepLast} (0 — не оставлять).\n` +
+            "Если диапазоны пересекаются, останутся все публикации.\n\n" +
+            "Это не удалит оригинальные публикации. Расширение не сможет отменить массовое действие."
       );
       if (!confirmed) return;
 
@@ -256,6 +282,7 @@
           delayMs,
           keepFirst,
           keepLast,
+          removeLast: quickLimit,
           diagnostics: runDiagnostics,
           getCsrfToken: () => Core.readCookie("csrftoken")
         });
@@ -273,15 +300,20 @@
       hideButton.disabled = true;
       firstInput.disabled = true;
       lastInput.disabled = true;
+      recentInput.disabled = true;
       progress.hidden = false;
-      setStatus("Проверяю сессию и получаю список…");
+      setStatus(quick ? "Проверяю сессию и получаю только последние публикации…" : "Проверяю сессию и получаю список…");
 
       const report = (update) => {
         if (!panel || client !== currentClient) return;
         if (update.stage === "listing") {
-          progress.textContent = `Получен список: ${update.count} публикаций (страница ${update.page})`;
+          progress.textContent = quick
+            ? `Для быстрого теста получено: ${update.count} публикаций (страница ${update.page})`
+            : `Получен список: ${update.count} публикаций (страница ${update.page})`;
         } else if (update.stage === "selected") {
-          progress.textContent = `Оставлено по настройкам: ${update.kept}; для удаления: ${update.remove}`;
+          progress.textContent = quick
+            ? `Для удаления: ${update.remove}; остальной список не загружался`
+            : `Оставлено по настройкам: ${update.kept}; для удаления: ${update.remove}`;
         } else if (update.stage === "unsaving") {
           progress.textContent = `Обработано ${update.current} из ${update.total}; удалено: ${update.unsaved}; пропущено: ${update.skipped}`;
         }
@@ -291,13 +323,19 @@
         const result = await currentClient.run(report);
         if (client !== currentClient) return;
         if (result.total === 0) {
-          setStatus("Сохранённых публикаций не найдено. Обновите страницу.");
+          setStatus(quick
+            ? "В первой странице не найдено ID. Остальной список не загружался."
+            : "Сохранённых публикаций не найдено. Обновите страницу.");
         } else if (result.remove === 0) {
           setStatus(`Ничего не удалено: выбранные диапазоны оставляют все ${result.kept} публикаций.`);
+        } else if (quick) {
+          setStatus(`Быстрый тест завершён: загружено ${result.total} из ${result.limit}; удалено ${result.unsaved}, пропущено ${result.skipped}. Остальной список не запрашивался. Обновите страницу.`);
         } else {
           setStatus(`Готово: удалено ${result.unsaved}, оставлено ${result.kept}, пропущено ${result.skipped}. Обновите страницу.`);
         }
-        progress.textContent = `Всего: ${result.total}; для удаления: ${result.remove}; оставлено: ${result.kept}`;
+        progress.textContent = quick
+          ? `Загружено для проверки: ${result.total}; для удаления: ${result.remove}; удалено: ${result.unsaved}`
+          : `Всего: ${result.total}; для удаления: ${result.remove}; оставлено: ${result.kept}`;
       } catch (error) {
         if (runDiagnostics) runDiagnostics.addError(error);
         if (client !== currentClient) return;
@@ -315,6 +353,7 @@
             hideButton.disabled = false;
             firstInput.disabled = false;
             lastInput.disabled = false;
+            recentInput.disabled = false;
           }
         }
         if (runDiagnostics) {
@@ -339,11 +378,13 @@
       const stored = await chrome.storage.local.get({
         delayMs: Core.DEFAULT_DELAY_MS,
         keepFirst: 0,
-        keepLast: 0
+        keepLast: 0,
+        removeLast: 0
       });
       delayMs = Core.normalizeDelay(stored.delayMs);
       keepFirst = Core.normalizeCount(stored.keepFirst);
       keepLast = Core.normalizeCount(stored.keepLast);
+      removeLast = Core.normalizeCount(stored.removeLast);
       updatePanelInputs();
     } catch (_) {
       // Defaults remain usable if storage is temporarily unavailable.
@@ -376,6 +417,7 @@
       if (changes.delayMs) delayMs = Core.normalizeDelay(changes.delayMs.newValue);
       if (changes.keepFirst) keepFirst = Core.normalizeCount(changes.keepFirst.newValue);
       if (changes.keepLast) keepLast = Core.normalizeCount(changes.keepLast.newValue);
+      if (changes.removeLast) removeLast = Core.normalizeCount(changes.removeLast.newValue);
       updatePanelInputs();
     });
   }

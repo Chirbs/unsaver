@@ -308,3 +308,104 @@ test("normalizeCount accepts zero and bounds saved settings", () => {
   assert.equal(Core.normalizeCount("invalid"), 0);
   assert.equal(Core.normalizeCount(100000000), Core.MAX_KEEP_COUNT);
 });
+
+test("quick mode removes only five recent IDs without loading remaining pages", async () => {
+  const requests = [];
+  const client = clientWithFetch(async (url) => {
+    requests.push(url);
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, {
+        items: [1, 2, 3, 4, 5, 6, 7].map((id) => ({ media: { pk: id } })),
+        more_available: true
+      });
+    }
+    return jsonResponse(200, { status: "ok" });
+  }, { removeLast: 5 });
+
+  const result = await client.run();
+  assert.deepEqual(result, {
+    total: 5,
+    remove: 5,
+    kept: 0,
+    unsaved: 5,
+    skipped: 0,
+    mode: "recent",
+    limit: 5
+  });
+  const listRequests = requests.filter((url) => url.includes("/api/v1/feed/saved/posts/"));
+  assert.equal(listRequests.length, 1);
+  assert.match(listRequests[0], /page_size=5/);
+  const unsavedIds = requests.slice(1).map((url) => url.match(/\/save\/(\d+)\/unsave\//)[1]);
+  assert.deepEqual(unsavedIds, ["1", "2", "3", "4", "5"]);
+});
+
+test("quick mode handles fewer than five saved items without extra pages", async () => {
+  const unsavedIds = [];
+  let listRequests = 0;
+  const client = clientWithFetch(async (url) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      listRequests += 1;
+      return jsonResponse(200, {
+        items: [1, 2, 3].map((id) => ({ media: { pk: id } })),
+        more_available: false
+      });
+    }
+    unsavedIds.push(url.match(/\/save\/(\d+)\/unsave\//)[1]);
+    return jsonResponse(200, { status: "ok" });
+  }, { removeLast: 5 });
+
+  const result = await client.run();
+  assert.equal(listRequests, 1);
+  assert.deepEqual(unsavedIds, ["1", "2", "3"]);
+  assert.deepEqual(result, {
+    total: 3,
+    remove: 3,
+    kept: 0,
+    unsaved: 3,
+    skipped: 0,
+    mode: "recent",
+    limit: 5
+  });
+});
+
+test("quick mode never paginates past the first page when IDs are insufficient", async () => {
+  const urls = [];
+  const client = clientWithFetch(async (url) => {
+    urls.push(url);
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, {
+        items: [{ media: { pk: 1 } }, { media: { pk: 2 } }],
+        more_available: true,
+        next_max_id: "cursor-1"
+      });
+    }
+    return jsonResponse(200, { status: "ok" });
+  }, { removeLast: 5 });
+
+  const result = await client.run();
+  assert.equal(urls.filter((url) => url.includes("/api/v1/feed/saved/posts/")).length, 1);
+  assert.equal(urls.some((url) => url.includes("max_id=")), false);
+  assert.deepEqual(result, {
+    total: 2,
+    remove: 2,
+    kept: 0,
+    unsaved: 2,
+    skipped: 0,
+    mode: "recent",
+    limit: 5
+  });
+});
+
+test("quick mode rejects retention ranges before making requests", async () => {
+  let requests = 0;
+  const client = clientWithFetch(async () => {
+    requests += 1;
+    return jsonResponse(200, { items: [] });
+  }, { removeLast: 5, keepFirst: 1 });
+
+  await assert.rejects(
+    () => client.run(),
+    (error) => error.message.includes("Первые") && error.message.includes("Последние")
+  );
+  assert.equal(requests, 0);
+});

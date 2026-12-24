@@ -189,6 +189,7 @@
       this.diagnostics = settings.diagnostics || null;
       this.keepFirst = normalizeCount(settings.keepFirst === undefined ? 0 : settings.keepFirst);
       this.keepLast = normalizeCount(settings.keepLast === undefined ? 0 : settings.keepLast);
+      this.removeLast = normalizeCount(settings.removeLast === undefined ? 0 : settings.removeLast);
       this.windowMs = settings.windowMs || RATE_WINDOW_MS;
       this.maxRequestsPerWindow = settings.maxRequestsPerWindow || MAX_REQUESTS_PER_WINDOW;
       this.sleepImpl = settings.sleepImpl || null;
@@ -375,15 +376,17 @@
       throw lastError || new UnsaverError("Не удалось выполнить запрос к Instagram");
     }
 
-    async listAll(onProgress) {
+    async listIds(onProgress, limit) {
+      const maxIds = normalizeCount(limit || 0);
       const ids = [];
       const seenIds = new Set();
       const seenCursors = new Set();
       let cursor = "";
-      let pageSize = PAGE_SIZE;
+      let pageSize = maxIds > 0 ? Math.min(PAGE_SIZE, Math.max(1, maxIds)) : PAGE_SIZE;
       let page = 0;
+      const pageLimit = maxIds > 0 ? 1 : MAX_PAGES;
 
-      while (page < MAX_PAGES) {
+      while (page < pageLimit) {
         this.throwIfCancelled();
         const query = `page_size=${pageSize}${cursor ? `&max_id=${encodeURIComponent(cursor)}` : ""}`;
         let payload;
@@ -394,7 +397,7 @@
             kind: "list"
           });
         } catch (error) {
-          if ((error.status === 400 || error.status === 422) && pageSize > FALLBACK_PAGE_SIZE) {
+          if ((error.status === 400 || error.status === 422) && pageSize !== FALLBACK_PAGE_SIZE) {
             pageSize = FALLBACK_PAGE_SIZE;
             continue;
           }
@@ -407,6 +410,7 @@
           if (id && !seenIds.has(id)) {
             seenIds.add(id);
             ids.push(id);
+            if (maxIds > 0 && ids.length >= maxIds) break;
           }
         }
 
@@ -415,6 +419,9 @@
           onProgress({ stage: "listing", page, count: ids.length });
         }
 
+        // A recent-items run does not need the remaining pages. In particular,
+        // do not require a cursor once enough unique IDs have been collected.
+        if (maxIds > 0 && ids.length >= maxIds) return ids;
         if (!parsed.hasMore) return ids;
         if (!parsed.nextMaxId) {
           throw new UnsaverError("Instagram не вернул курсор для следующей страницы списка");
@@ -427,17 +434,38 @@
         cursor = parsed.nextMaxId;
       }
 
+      // Quick diagnostics are deliberately bounded to one page. Returning
+      // partial IDs is safer than walking the entire feed to find enough items.
+      if (maxIds > 0) return ids;
       throw new UnsaverError("Список сохранённых публикаций слишком большой или пагинация не завершается");
+    }
+
+    async listAll(onProgress) {
+      return this.listIds(onProgress, 0);
+    }
+
+    async listRecent(limit, onProgress) {
+      const count = normalizeCount(limit);
+      if (count <= 0) return [];
+      return this.listIds(onProgress, count);
     }
 
     async run(onProgress) {
       this.throwIfCancelled();
+      const quick = this.removeLast > 0;
+      if (quick && (this.keepFirst > 0 || this.keepLast > 0)) {
+        throw new UnsaverError("В быстром режиме установите «Первые» и «Последние» в 0");
+      }
       if (!this.getCsrfToken()) {
         throw new UnsaverError("Не найден csrftoken. Обновите Instagram и убедитесь, что вы вошли в аккаунт");
       }
 
-      const ids = await this.listAll(onProgress);
-      const idsToUnsave = selectIdsToUnsave(ids, this.keepFirst, this.keepLast);
+      const ids = quick
+        ? await this.listRecent(this.removeLast, onProgress)
+        : await this.listAll(onProgress);
+      const idsToUnsave = quick
+        ? ids.slice(0, this.removeLast)
+        : selectIdsToUnsave(ids, this.keepFirst, this.keepLast);
       const kept = ids.length - idsToUnsave.length;
 
       if (onProgress) {
@@ -513,13 +541,18 @@
         );
       }
 
-      return {
+      const result = {
         total: ids.length,
         remove: idsToUnsave.length,
         kept,
         unsaved,
         skipped
       };
+      if (quick) {
+        result.mode = "recent";
+        result.limit = this.removeLast;
+      }
+      return result;
     }
   }
 
