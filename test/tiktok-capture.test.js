@@ -1,0 +1,705 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const Core = require("../src/tiktok-capture-core.js");
+const Instagram = require("../src/core.js");
+
+const sanitizeEntry = Core.sanitizeEntry;
+
+function jsonResponse(status, payload, headers) {
+  const responseHeaders = Object.fromEntries(
+    Object.entries(headers || {}).map(([key, value]) => [key.toLowerCase(), value])
+  );
+  const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    headers: { get: (name) => responseHeaders[name.toLowerCase()] || null },
+    text: async () => text
+  };
+}
+
+const CONTEXT = {
+  secUid: "test-sec-uid",
+  deviceId: "7722735126107751969",
+  odinId: "6892511941492900869",
+  region: "US",
+  language: "en",
+  pageSize: 35
+};
+
+test("context prefers the signed-in account and preserves a large device ID", () => {
+  const hydration = '{"__DEFAULT_SCOPE__":{"webapp.app-context":{"user":{"secUid":"own-sec-uid","uniqueId":"own-user"},"csrfToken":"app-csrf","wid":7722735126107751969},"webapp.user-detail":{"userInfo":{"user":{"secUid":"other-sec-uid","uniqueId":"other-user"}}}}}';
+  const context = Core.extractContext(
+    hydration,
+    "tt_csrf_token=cookie-csrf",
+    { location: { pathname: "/@own-user" } }
+  );
+  assert.equal(context.secUid, "own-sec-uid");
+  assert.equal(context.csrfToken, "app-csrf");
+  assert.equal(context.deviceId, "7722735126107751969");
+});
+
+test("capture ignores unrelated TikTok requests, including following requests", () => {
+  const recorder = new Core.CaptureRecorder();
+  const entry = recorder.add({
+    url: "https://www.tiktok.com/api/user/following/request/list/?aid=1988&msToken=secret",
+    method: "GET",
+    status: 200,
+    body: "{}"
+  });
+  assert.equal(entry, null);
+  assert.equal(recorder.entries.length, 0);
+});
+
+test("request sanitizer omits plain text and arbitrary form values", () => {
+  const plain = sanitizeEntry({
+    url: "https://www.tiktok.com/api/item/collect/",
+    method: "POST",
+    requestBody: "authorization: Bearer abc def; sessionid=foo",
+    body: "statusCode: 0"
+  });
+  assert.equal(plain.request.body, "[request body omitted]");
+  assert.equal(plain.response.body, "[non-JSON response omitted; 13 chars]");
+  const form = sanitizeEntry({
+    url: "https://www.tiktok.com/api/item/collect/",
+    method: "POST",
+    requestBody: "action=2&aid=1988&itemId=7712345678901234567&token=secret&channel=https://secret.invalid",
+    body: "statusCode:0"
+  });
+  assert.equal(form.request.body, "action=2&aid=1988&itemId=7712345678901234567&token=__redacted__&channel=__redacted__");
+});
+
+test("capture redacts credentials and preserves exact opaque item IDs and API shape", () => {
+  const recorder = new Core.CaptureRecorder();
+  recorder.add({
+    url: "https://www.tiktok.com/api/item/collect/?aid=1988&action=2&itemId=7712345678901234567&secUid=SECRET_SEC_UID&msToken=SECRET_TOKEN&X-Bogus=SECRET_BOGUS",
+    method: "POST",
+    status: 200,
+    contentType: "application/json",
+    responseHeaders: { "bd-tt-error-code": "0" },
+    headers: { cookie: "sessionid=SECRET_COOKIE", accept: "*/*" },
+    requestBody: "",
+    body: '{"statusCode":0,"itemList":[{"id":7712345678901234567,"secUid":"SECRET_SEC_UID","author":{"uniqueId":"private-user"},"url":"https://www.tiktokcdn.com/SECRET_MEDIA","name":"private"}],"hasMore":false}'
+  });
+
+  assert.equal(recorder.entries.length, 1);
+  const entry = recorder.entries[0];
+  const serialized = JSON.stringify(entry);
+  assert.doesNotMatch(serialized, /SECRET|private-user|sessionid|SECRET_BOGUS/);
+  assert.match(entry.request.url, /action=2/);
+  assert.match(entry.request.url, /itemId=7712345678901234567/);
+  assert.match(entry.request.url, /secUid=__redacted__/);
+  assert.match(entry.request.url, /msToken=__redacted__/);
+  assert.equal(entry.request.headers.cookie, undefined);
+  assert.equal(entry.response.headers["bd-tt-error-code"], "0");
+  const body = JSON.parse(entry.response.body);
+  assert.equal(body.statusCode, 0);
+  assert.equal(body.itemList[0].id, "7712345678901234567");
+  assert.equal(body.itemList[0].secUid, "[redacted]");
+  assert.equal(body.itemList[0].author, "[redacted]");
+  assert.equal(body.hasMore, false);
+});
+
+test("object XHR responses never export rounded numeric IDs", () => {
+  const exact = "7712345678901234567";
+  const rounded = JSON.parse(exact);
+  const serialized = Core.serializeObjectResponse({ itemList: [{ id: rounded }] });
+  assert.equal(serialized.bodyOmitted, true);
+  assert.doesNotMatch(serialized.body, /7712345678901235000/);
+  assert.match(serialized.body, /unsafe ID omitted/);
+
+  const recorder = new Core.CaptureRecorder();
+  recorder.add({
+    url: "https://www.tiktok.com/api/collection/item_list/?collectionId=7000000000000000001",
+    method: "GET",
+    status: 200,
+    body: serialized.body,
+    bodyOmitted: serialized.bodyOmitted
+  });
+  const report = recorder.getReport({ complete: true });
+  assert.equal(report.omittedBodies, 1);
+  assert.equal(report.complete, false);
+  assert.doesNotMatch(JSON.stringify(report), /7712345678901235000/);
+});
+
+test("capture report marks missing removal and list responses without inventing success", () => {
+  const recorder = new Core.CaptureRecorder();
+  recorder.add({
+    url: "https://www.tiktok.com/api/user/collection_list/?aid=1988&secUid=secret&publicOnly=false",
+    method: "GET",
+    status: 200,
+    body: '{"statusCode":0,"collectionList":[],"hasMore":false}'
+  });
+  const report = recorder.getReport({ complete: true });
+  assert.equal(report.format, "unsaver-tiktok-capture");
+  assert.equal(report.coverage.collectionListPages, 1);
+  assert.equal(report.coverage.unsaveRequests, 0);
+  assert.equal(report.complete, false);
+  assert.ok(report.coverage.missing.includes("Подтверждение удаления"));
+  assert.ok(report.coverage.missing.includes("Список избранного"));
+});
+
+test("capture does not require collection-item responses when there are no collections", () => {
+  const recorder = new Core.CaptureRecorder();
+  const add = (url, method, body, status = 200) => recorder.add({
+    url: `https://www.tiktok.com${url}`,
+    method,
+    status,
+    contentType: "application/json",
+    body: JSON.stringify(body)
+  });
+  add(Core.COLLECTIONS_PATH, "GET", { statusCode: 0, collectionList: [], hasMore: false });
+  add(Core.FAVORITES_PATH, "GET", { statusCode: 0, itemList: [{ id: "7712345678901234567" }], hasMore: false });
+  add(Core.UNSAVE_PATH, "POST", { statusCode: 0 });
+  const report = recorder.getReport({ complete: true });
+  assert.equal(report.complete, true);
+  assert.equal(report.coverage.missing.includes("Содержимое коллекций"), false);
+
+  recorder.entries[0].response.status = 500;
+  const failedEmptyCollections = recorder.getReport({ complete: true });
+  assert.equal(failedEmptyCollections.complete, false);
+  assert.ok(failedEmptyCollections.coverage.missing.includes("Содержимое коллекций"));
+});
+
+test("capture marks truncated history as incomplete", () => {
+  const recorder = new Core.CaptureRecorder({ maxEntries: 1 });
+  for (let index = 0; index < 2; index += 1) {
+    recorder.add({
+      url: "https://www.tiktok.com/api/user/collection_list/?aid=1988",
+      method: "GET",
+      status: 200,
+      body: '{"statusCode":0,"collectionList":[],"hasMore":false}'
+    });
+  }
+  const report = recorder.getReport({ complete: true });
+  assert.equal(report.truncated, true);
+  assert.equal(report.complete, false);
+});
+
+test("automatic capture walks every collection and every favorites page without POST", async () => {
+  const requests = [];
+  const firstCollection = "7000000000000000001";
+  const secondCollection = "7000000000000000002";
+  const largeItem = "7712345678901234567";
+  const fetchImpl = async (url, options) => {
+    const parsed = new URL(url);
+    requests.push({ url: parsed, options });
+    const path = parsed.pathname;
+    const cursor = parsed.searchParams.get("cursor") || "0";
+    const collection = parsed.searchParams.get("collectionId");
+    if (path === Core.COLLECTIONS_PATH) {
+      if (cursor === "0") {
+        return jsonResponse(200, {
+          statusCode: 0,
+          collectionList: [
+            { collectionId: firstCollection, name: "Download", total: "1" },
+            { collectionId: secondCollection, name: "Other", total: "0" }
+          ],
+          hasMore: true,
+          cursor: "30"
+        });
+      }
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false, cursor: "60" });
+    }
+    if (path === Core.COLLECTION_ITEMS_PATH) {
+      assert.equal(parsed.searchParams.get("sourceType"), "113");
+      if (collection === firstCollection) {
+        return jsonResponse(200, `{"statusCode":0,"itemList":[{"id":${largeItem}}],"hasMore":false}`);
+      }
+      return jsonResponse(200, { statusCode: 0, itemList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      if (cursor === "0") {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: [{ id: largeItem }, { id: "7712345678901234568" }],
+          hasMore: true,
+          cursor: "30"
+        });
+      }
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: "7712345678901234569" }], hasMore: false });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+
+  const recorded = [];
+  const result = await Core.collectLists({
+    fetchImpl,
+    context: CONTEXT,
+    onResponse: (entry) => recorded.push(entry)
+  });
+  assert.equal(result.complete, true);
+  assert.equal(recorded.length, requests.length);
+  assert.equal(requests.every(({ options }) => options.__unsaverCaptureSkipHook === true), true);
+  assert.equal(result.collections, 2);
+  assert.equal(result.collectionListPages, 2);
+  assert.equal(result.collectionItemPages, 2);
+  assert.equal(result.favoritesPages, 2);
+  assert.equal(result.favorites, 3);
+  assert.equal(requests.every(({ options }) => options.method === "GET"), true);
+  assert.equal(requests.some(({ url }) => url.pathname === Core.UNSAVE_PATH), false);
+  assert.ok(requests.some(({ url }) => url.pathname === Core.COLLECTION_ITEMS_PATH && url.searchParams.get("collectionId") === secondCollection));
+});
+
+test("automatic capture reports an incomplete collection instead of claiming full coverage", async () => {
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [{ collectionId: "7000000000000000001", total: "1" }],
+        hasMore: false
+      });
+    }
+    if (parsed.pathname === Core.COLLECTION_ITEMS_PATH) {
+      return jsonResponse(200, { statusCode: 0, unexpected: [], hasMore: false });
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [], hasMore: false });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  const result = await Core.collectLists({ fetchImpl, context: CONTEXT });
+  assert.equal(result.complete, false);
+  assert.ok(result.errors.some((error) => error.code === "UNKNOWN_LIST"));
+});
+
+test("automatic capture rejects an item without an exact ID", async () => {
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ author: {} }], hasMore: false });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const result = await Core.collectLists({ fetchImpl, context: CONTEXT });
+  assert.equal(result.complete, false);
+  assert.ok(result.errors.some((error) => error.code === "INVALID_ITEM"));
+});
+
+test("list parser accepts snake_case pagination but rejects missing pagination", () => {
+  const page = Core.parseListPage({ status_code: 0, item_list: [], has_more: false }, "items");
+  assert.equal(page.hasMore, false);
+  assert.throws(() => Core.parseListPage({ statusCode: 0, itemList: [] }, "items"), /next|страниц/i);
+});
+
+test("selectIdsOutsideCollections uses the complete collection union and rejects rounded IDs", () => {
+  assert.deepEqual(
+    Core.selectIdsOutsideCollections(["1", "2", "2", "3"], new Set(["2"])),
+    ["1", "3"]
+  );
+  assert.throws(
+    () => Core.selectIdsOutsideCollections(["1", 7712345678901234567], []),
+    (error) => error.code === "INVALID_ID"
+  );
+});
+
+test("strict removal enumerates private and Download collections before one exact POST", async () => {
+  const outside = "7712345678901234567";
+  const inDownload = "7712345678901234568";
+  const inPrivate = "7712345678901234569";
+  const requests = [];
+  const fetchImpl = async (url, options) => {
+    const parsed = new URL(url);
+    requests.push({ url: parsed, options });
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      assert.equal(options.method, "POST");
+      assert.equal(parsed.searchParams.get("action"), "2");
+      assert.equal(parsed.searchParams.get("itemId"), outside);
+      assert.equal(options.headers["tt-csrf-token"], "test-csrf");
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    if (parsed.pathname === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [
+          { collectionId: "7000000000000000001", name: "Download", total: "1" },
+          { collectionId: "7000000000000000002", name: "Private", total: "1" }
+        ],
+        hasMore: false
+      });
+    }
+    if (parsed.pathname === Core.COLLECTION_ITEMS_PATH) {
+      const id = parsed.searchParams.get("collectionId") === "7000000000000000001" ? inDownload : inPrivate;
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id }], hasMore: false });
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      if ((parsed.searchParams.get("cursor") || "0") === "0") {
+        return jsonResponse(200, `{"statusCode":0,"itemList":[{"id":${outside}},{"id":${inDownload}},{"id":${inPrivate}}],"hasMore":true,"cursor":"30"}`);
+      }
+      return jsonResponse(200, { statusCode: 0, itemList: [], hasMore: false });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+
+  let confirmed = false;
+  const result = await Core.removeOutsideCollections({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    delayMs: 0,
+    confirm: (enumeration) => {
+      confirmed = true;
+      assert.deepEqual(enumeration.idsToUnsave, [outside]);
+      assert.deepEqual(new Set(enumeration.collectionUnionIds), new Set([inDownload, inPrivate]));
+      return true;
+    }
+  });
+  assert.equal(confirmed, true);
+  assert.equal(result.unsaved, 1);
+  assert.equal(result.remaining, 0);
+  assert.equal(requests.filter(({ url }) => url.pathname === Core.UNSAVE_PATH).length, 1);
+  assert.equal(requests.filter(({ url }) => url.pathname === Core.FAVORITES_PATH).length, 2);
+  assert.equal(requests.every(({ options }) => options.__unsaverCaptureSkipHook === true), true);
+});
+
+test("strict removal stops before POST when pagination or expected envelope is incomplete", async () => {
+  for (const favorites of [
+    { statusCode: 0, itemList: [{ id: "7712345678901234567" }] },
+    { statusCode: 0, itemList: [{ id: "7712345678901234567" }], hasMore: true }
+  ]) {
+    let posts = 0;
+    const fetchImpl = async (url) => {
+      const path = new URL(url).pathname;
+      if (path === Core.UNSAVE_PATH) {
+        posts += 1;
+        return jsonResponse(200, { statusCode: 0 });
+      }
+      if (path === Core.COLLECTIONS_PATH) {
+        return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+      }
+      if (path === Core.FAVORITES_PATH) return jsonResponse(200, favorites);
+      throw new Error(`unexpected ${path}`);
+    };
+    await assert.rejects(
+      () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+      (error) => error.code === "UNKNOWN_PAGINATION"
+    );
+    assert.equal(posts, 0);
+  }
+});
+
+test("strict removal rejects conflicting item IDs and incomplete totals", async () => {
+  const cases = [
+    {
+      payload: { statusCode: 0, itemList: [{ id: "1", aweme_id: "2" }], hasMore: false },
+      code: "AMBIGUOUS_ITEM"
+    },
+    {
+      payload: { statusCode: 0, itemList: [{ id: "1" }], hasMore: false, total: 2 },
+      code: "INCOMPLETE_FAVORITES"
+    }
+  ];
+  for (const item of cases) {
+    let posts = 0;
+    const fetchImpl = async (url) => {
+      const path = new URL(url).pathname;
+      if (path === Core.UNSAVE_PATH) {
+        posts += 1;
+        return jsonResponse(200, { statusCode: 0 });
+      }
+      if (path === Core.COLLECTIONS_PATH) {
+        return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+      }
+      if (path === Core.FAVORITES_PATH) return jsonResponse(200, item.payload);
+      throw new Error(`unexpected ${path}`);
+    };
+    await assert.rejects(
+      () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+      (error) => error.code === item.code
+    );
+    assert.equal(posts, 0);
+  }
+});
+
+test("strict removal treats a conflicting TikTok header as ambiguous and sends no POST", async () => {
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, { statusCode: 0 });
+    }
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [{ collectionId: "7000000000000000001", total: "1" }], hasMore: false });
+    }
+    if (path === Core.COLLECTION_ITEMS_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: "7712345678901234568" }], hasMore: false }, { "bd-tt-error-code": "1" });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: "7712345678901234567" }], hasMore: false });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+    (error) => error.code === "TIKTOK_HEADER_ERROR"
+  );
+  assert.equal(posts, 0);
+});
+
+test("an ambiguous removal response stops all later POSTs and reports confirmed progress", async () => {
+  const first = "7712345678901234567";
+  const second = "7712345678901234568";
+  let posts = 0;
+  const fetchImpl = async (url, options) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posts += 1;
+      if (posts === 1) return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+      return jsonResponse(200, {}, { "bd-tt-error-code": "0" });
+    }
+    if (parsed.pathname === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: first }, { id: second }], hasMore: false });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+    (error) => {
+      assert.equal(error.code, "MISSING_ENVELOPE");
+      assert.equal(error.unsaved, 1);
+      assert.equal(error.remaining, 1);
+      return true;
+    }
+  );
+  assert.equal(posts, 2);
+});
+
+test("strict removal refuses a different profile before any request", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return jsonResponse(200, {});
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({
+      fetchImpl,
+      context: { ...CONTEXT, uniqueId: "own-user" },
+      location: { pathname: "/@other-user" },
+      confirm: true,
+      delayMs: 0
+    }),
+    (error) => error.code === "WRONG_PROFILE"
+  );
+  assert.equal(calls, 0);
+});
+
+test("removal without confirmation never sends a POST", async () => {
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, { statusCode: 0 });
+    }
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: "7712345678901234567" }], hasMore: false });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: false, delayMs: 0 }),
+    (error) => error.code === "CONFIRMATION_REQUIRED"
+  );
+  assert.equal(posts, 0);
+});
+
+test("Instagram fast mode has bounded defaults and stops on the first 429", async () => {
+  const regular = new Instagram.UnsaverClient({ getCsrfToken: () => "test" });
+  assert.equal(regular.delayMs, 1500);
+  assert.equal(regular.listDelayMs, 50);
+  assert.equal(regular.maxRequestsPerWindow, 180);
+
+  let calls = 0;
+  const fast = new Instagram.UnsaverClient({
+    fastMode: true,
+    getCsrfToken: () => "test",
+    fetchImpl: async () => {
+      calls += 1;
+      return jsonResponse(429, { message: "slow down" }, { "retry-after": "0" });
+    },
+    sleepImpl: async () => {}
+  });
+  assert.equal(fast.delayMs, Instagram.FAST_DELAY_MS);
+  assert.equal(fast.listDelayMs, Instagram.FAST_LIST_DELAY_MS);
+  assert.equal(fast.maxRequestsPerWindow, Instagram.FAST_MAX_REQUESTS_PER_WINDOW);
+  await assert.rejects(() => fast.request("/api/graphql", { method: "POST", body: "" }), (error) => {
+    assert.equal(error.status, 429);
+    return true;
+  });
+  assert.equal(calls, 1);
+});
+
+test("capture preserves exact IDs in ID arrays and removes URL and body secrets", () => {
+  const exact = "7712345678901234567";
+  const recorder = new Core.CaptureRecorder();
+  const entry = recorder.add({
+    url: `https://user:pass@www.tiktok.com/api/collection/item_list/?collectionId=7000000000000000001`,
+    method: "GET",
+    status: 200,
+    contentType: "application/json",
+    body: `{"statusCode":0,"itemList":[${exact}],"hasMore":false}`,
+    requestBody: "tt_csrf_token=secret; sec_uid=abc; authorization=Bearer abc"
+  });
+  assert.ok(entry);
+  assert.equal(entry.response.body.includes(exact), true);
+  assert.doesNotMatch(entry.response.body, /7712345678901235000/);
+  assert.doesNotMatch(entry.request.url, /user:pass/);
+  assert.doesNotMatch(entry.request.body, /secret|abc|Bearer/);
+});
+
+test("object responses omit rounded IDs inside raw ID arrays", () => {
+  const rounded = JSON.parse("7712345678901234567");
+  const serialized = Core.serializeObjectResponse({ itemList: [rounded] });
+  assert.equal(serialized.bodyOmitted, true);
+  assert.doesNotMatch(serialized.body, /7712345678901235000/);
+  assert.match(serialized.body, /unsafe ID omitted/);
+});
+
+test("capture report rejects an HTTP 200 TikTok error envelope", () => {
+  const recorder = new Core.CaptureRecorder();
+  const add = (path, method, payload) => recorder.add({
+    url: `https://www.tiktok.com${path}`,
+    method,
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify(payload)
+  });
+  add(Core.COLLECTIONS_PATH, "GET", { statusCode: 0, collectionList: [], hasMore: false });
+  add(Core.FAVORITES_PATH, "GET", { statusCode: 1, itemList: [], hasMore: false });
+  add(Core.UNSAVE_PATH, "POST", { statusCode: 0 });
+  const report = recorder.getReport({ complete: true });
+  assert.equal(report.complete, false);
+  assert.ok(report.coverage.invalid.includes("Список избранного"));
+});
+
+test("strict removal rejects conflicting collection metadata totals", async () => {
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, { statusCode: 0 });
+    }
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [{ collectionId: "7000000000000000001", total: 0, itemCount: 1 }],
+        hasMore: false
+      });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [], hasMore: false });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+    (error) => error.code === "AMBIGUOUS_COLLECTION"
+  );
+  assert.equal(posts, 0);
+});
+
+test("strict removal stops later POSTs if the profile changes after a confirmed POST", async () => {
+  const location = { pathname: "/@own-user" };
+  const first = "7712345678901234567";
+  const second = "7712345678901234568";
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      location.pathname = "/@other-user";
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: first }, { id: second }], hasMore: false });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({
+      fetchImpl,
+      context: { ...CONTEXT, uniqueId: "own-user" },
+      location,
+      confirm: true,
+      delayMs: 0
+    }),
+    (error) => error.code === "WRONG_PROFILE" && error.unsaved === 1
+  );
+  assert.equal(posts, 1);
+});
+
+test("Instagram and TikTok removals run concurrently with independent clients", async () => {
+  const instagram = new Instagram.UnsaverClient({
+    getCsrfToken: () => "test-csrf",
+    delayMs: 0,
+    listDelayMs: 0,
+    maxRequestsPerWindow: 1000,
+    sleepImpl: async () => {},
+    graphqlContext: {
+      docId: "123456789012345",
+      actorId: "17841400123456789",
+      lsd: "test-lsd",
+      dtsg: "test-dtsg"
+    },
+    fetchImpl: async (url, options) => {
+      if (url.includes("/api/v1/feed/saved/posts/")) {
+        return jsonResponse(200, { items: [{ media: { pk: "111" } }], more_available: false });
+      }
+      const params = new URLSearchParams(options.body || "");
+      const variables = JSON.parse(params.get("variables") || "{}");
+      const id = variables.input.media_id;
+      return jsonResponse(200, {
+        data: { xig_media_unsave: { media: { id: `${id}_123` } } }
+      });
+    }
+  });
+  let tiktokPosts = 0;
+  const tiktokFetch = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: "7712345678901234567" }],
+        hasMore: false
+      });
+    }
+    if (path === Core.UNSAVE_PATH) {
+      tiktokPosts += 1;
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+
+  const [instagramResult, tiktokResult] = await Promise.all([
+    instagram.run(),
+    Core.removeOutsideCollections({
+      fetchImpl: tiktokFetch,
+      context: { ...CONTEXT, csrfToken: "test-csrf" },
+      confirm: true,
+      delayMs: 0
+    })
+  ]);
+  assert.equal(instagramResult.unsaved, 1);
+  assert.equal(tiktokResult.unsaved, 1);
+  assert.equal(tiktokPosts, 1);
+  assert.equal(instagram.cancelled, false);
+});

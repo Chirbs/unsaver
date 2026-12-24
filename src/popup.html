@@ -9,33 +9,41 @@
   <body>
     <main>
       <h1>Unsaver</h1>
-      <p class="description">Удаление сохранённых публикаций Instagram с контролируемой паузой.</p>
+      <p class="description">Instagram unsave с контролируемой паузой; TikTok capture и безопасное удаление вне коллекций.</p>
 
       <div class="field">
         <label for="delay">Пауза между удалениями, мс</label>
         <input id="delay" class="number-input" type="number" min="500" max="10000" step="100" value="1500" inputmode="numeric">
       </div>
 
+      <div class="field fast-field">
+        <label class="checkbox-label" for="fast-mode">
+          <input id="fast-mode" type="checkbox">
+          Быстрый режим (экспериментальный)
+        </label>
+        <p class="hint">250 мс между удалениями, 25 мс между страницами списка и не более 600 запросов за 5 минут. Запросы остаются последовательными; при HTTP 429 работа останавливается. Гарантии отсутствия бана нет.</p>
+      </div>
+
       <fieldset class="keep-settings">
         <legend>Оставить в Saved</legend>
         <div class="count-row">
-          <label for="keep-first">Первые</label>
+          <label for="keep-first">Первые добавленные</label>
           <input id="keep-first" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
         </div>
         <div class="count-row">
-          <label for="keep-last">Последние</label>
+          <label for="keep-last">Последние добавленные</label>
           <input id="keep-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
         </div>
       </fieldset>
       <div class="field quick-field">
         <label for="remove-last">Быстрый тест: удалить только последние</label>
         <input id="remove-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
-        <p class="hint">0 — обычный режим. 5 — только до 5 последних сохранённых (первые 5 в выдаче Instagram), без остальных страниц. Для быстрого теста «Первые» и «Последние» должны быть 0.</p>
+        <p class="hint">0 — обычный режим. 5 — только до 5 newest-saved (первые 5 в newest-first выдаче Instagram), без остальных страниц. Для быстрого теста оба диапазона должны быть 0.</p>
       </div>
-      <p class="hint">0 — не оставлять. Порядок — как в списке Instagram. Например, «оставить первые 10» означает: первые = 10, последние = 0.</p>
+      <p class="hint">0 — не оставлять. «Первые добавленные» — oldest-saved; «Последние добавленные» — newest-saved. При newest-first API первые добавленные берутся с конца списка. Если заданы оба поля, останутся оба диапазона, а не только второе число.</p>
       <p id="settings-status" class="settings-status" role="status" aria-live="polite"></p>
       <button id="save" class="save-button" type="button">Сохранить настройки</button>
-      <p class="hint">Пауза применяется к unsave. Список загружается отдельным быстрым режимом. Рекомендуется 1500 мс; меньшая пауза увеличивает нагрузку на сервис.</p>
+      <p class="hint">Пауза применяется к unsave. Обычный режим использует 1500 мс; быстрый режим включается отдельным переключателем выше. Меньшая пауза увеличивает нагрузку на сервис.</p>
 
       <ol class="instructions">
         <li>Войдите в Instagram в этом профиле Chrome.</li>

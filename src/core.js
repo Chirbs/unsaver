@@ -15,6 +15,11 @@
   const APP_ID = "936619743392459";
   const DEFAULT_DELAY_MS = 1500;
   const DEFAULT_LIST_DELAY_MS = 50;
+  // Opt-in fast mode keeps requests sequential and stops on the first 429.
+  // It is deliberately not the default: no pacing can promise a ban-free run.
+  const FAST_DELAY_MS = 250;
+  const FAST_LIST_DELAY_MS = 25;
+  const FAST_MAX_REQUESTS_PER_WINDOW = 600;
   const RATE_WINDOW_MS = 5 * 60 * 1000;
   const MAX_REQUESTS_PER_WINDOW = 180;
   const MAX_BACKOFF_MS = 5 * 60 * 1000;
@@ -79,13 +84,16 @@
 
   function selectIdsToUnsave(ids, keepFirst, keepLast) {
     const list = Array.isArray(ids) ? ids : [];
-    const first = normalizeCount(keepFirst);
-    const last = normalizeCount(keepLast);
+    const keepOldest = normalizeCount(keepFirst);
+    const keepNewest = normalizeCount(keepLast);
 
-    // The ranges are allowed to overlap. If together they cover the list,
-    // keeping everything is safer than deleting an arbitrary middle item.
-    if (first + last >= list.length) return [];
-    return list.slice(first, list.length - last);
+    // The confirmed Saved feed is newest-saved first. The UI's "first added"
+    // range is therefore a suffix of this array, while "last added" is a
+    // prefix. Keep the positional meaning out of the user-facing settings.
+    // If the ranges overlap or cover the list, keeping everything is safer
+    // than deleting an item that belongs to either requested range.
+    if (keepOldest + keepNewest >= list.length) return [];
+    return list.slice(keepNewest, list.length - keepOldest);
   }
 
   function readCookie(name, cookieString) {
@@ -660,14 +668,20 @@
       const settings = options || {};
       this.fetchImpl = settings.fetchImpl || ((...args) => globalThis.fetch(...args));
       this.getCsrfToken = settings.getCsrfToken || (() => readCookie("csrftoken"));
-      this.delayMs = normalizeDelay(settings.delayMs === undefined ? DEFAULT_DELAY_MS : settings.delayMs);
-      this.listDelayMs = normalizeListDelay(settings.listDelayMs === undefined ? DEFAULT_LIST_DELAY_MS : settings.listDelayMs);
+      this.fastMode = settings.fastMode === true;
+      this.delayMs = normalizeDelay(settings.delayMs === undefined
+        ? (this.fastMode ? FAST_DELAY_MS : DEFAULT_DELAY_MS)
+        : settings.delayMs);
+      this.listDelayMs = normalizeListDelay(settings.listDelayMs === undefined
+        ? (this.fastMode ? FAST_LIST_DELAY_MS : DEFAULT_LIST_DELAY_MS)
+        : settings.listDelayMs);
       this.diagnostics = settings.diagnostics || null;
       this.keepFirst = normalizeCount(settings.keepFirst === undefined ? 0 : settings.keepFirst);
       this.keepLast = normalizeCount(settings.keepLast === undefined ? 0 : settings.keepLast);
       this.removeLast = normalizeCount(settings.removeLast === undefined ? 0 : settings.removeLast);
       this.windowMs = settings.windowMs || RATE_WINDOW_MS;
-      this.maxRequestsPerWindow = settings.maxRequestsPerWindow || MAX_REQUESTS_PER_WINDOW;
+      this.maxRequestsPerWindow = settings.maxRequestsPerWindow ||
+        (this.fastMode ? FAST_MAX_REQUESTS_PER_WINDOW : MAX_REQUESTS_PER_WINDOW);
       this.sleepImpl = settings.sleepImpl || null;
       this.now = settings.now || Date.now;
       this.document = settings.document !== undefined
@@ -818,7 +832,9 @@
         const status = response.status;
         if (status === 429) {
           lastError = new UnsaverError("Instagram ограничил частоту запросов (HTTP 429)", 429);
-          if (attempt >= 3) throw lastError;
+          // Fast mode is explicitly opt-in. Do not keep hammering a service
+          // that has already asked us to slow down; the user can retry later.
+          if (this.fastMode || attempt >= 3) throw lastError;
 
           const retryAfter = parseRetryAfter(
             response.headers && response.headers.get ? response.headers.get("retry-after") : "",
@@ -1026,7 +1042,7 @@
       this.throwIfCancelled();
       const quick = this.removeLast > 0;
       if (quick && (this.keepFirst > 0 || this.keepLast > 0)) {
-        throw new UnsaverError("В быстром режиме установите «Первые» и «Последние» в 0");
+        throw new UnsaverError("В быстром тесте установите оба диапазона «Первые добавленные» и «Последние добавленные» в 0");
       }
       if (!this.getCsrfToken()) {
         throw new UnsaverError("Не найден csrftoken. Обновите Instagram и убедитесь, что вы вошли в аккаунт");
@@ -1052,59 +1068,72 @@
       let unsaved = 0;
       let skipped = 0;
       let consecutiveNotFound = 0;
+      // Preserve the Saved API order. On a newest-saved feed this processes
+      // the newest saves first; do not reverse it without contrary evidence.
+      // Quick mode still reads only its bounded first page.
+      try {
+        for (let index = 0; index < idsToUnsave.length; index += 1) {
+          this.throwIfCancelled();
+          const id = idsToUnsave[index];
+          if (onProgress) {
+            onProgress({
+              stage: "unsaving",
+              current: index + 1,
+              total: idsToUnsave.length,
+              unsaved,
+              skipped,
+              kept
+            });
+          }
 
-      for (let index = 0; index < idsToUnsave.length; index += 1) {
-        this.throwIfCancelled();
-        const id = idsToUnsave[index];
-        if (onProgress) {
-          onProgress({
-            stage: "unsaving",
-            current: index + 1,
-            total: idsToUnsave.length,
-            unsaved,
-            skipped,
-            kept
-          });
-        }
-
-        try {
-          await this.unsave(id);
-          unsaved += 1;
-          consecutiveNotFound = 0;
-        } catch (error) {
-          // An item can disappear between listing and unsaving. Count that separately,
-          // but stop a repeated 404 pattern instead of sending hundreds of bad requests.
-          if (error.status === 404) {
-            skipped += 1;
-            consecutiveNotFound += 1;
-            if (consecutiveNotFound >= MAX_CONSECUTIVE_NOT_FOUND) {
-              throw new UnsaverError(
-                "Instagram вернул HTTP 404 несколько раз подряд. Проверьте endpoint и media ID; сохраните диагностику JSON.",
-                404
-              );
+          try {
+            await this.unsave(id);
+            unsaved += 1;
+            consecutiveNotFound = 0;
+          } catch (error) {
+            // An item can disappear between listing and unsaving. Count that separately,
+            // but stop a repeated 404 pattern instead of sending hundreds of bad requests.
+            if (error.status === 404) {
+              skipped += 1;
+              consecutiveNotFound += 1;
+              if (consecutiveNotFound >= MAX_CONSECUTIVE_NOT_FOUND) {
+                throw new UnsaverError(
+                  "Instagram вернул HTTP 404 несколько раз подряд. Проверьте endpoint и media ID; сохраните диагностику JSON.",
+                  404
+                );
+              }
+            } else {
+              throw error;
             }
-          } else {
-            throw error;
+          }
+
+          if (onProgress) {
+            onProgress({
+              stage: "unsaving",
+              current: index + 1,
+              total: idsToUnsave.length,
+              unsaved,
+              skipped,
+              kept
+            });
           }
         }
 
-        if (onProgress) {
-          onProgress({
-            stage: "unsaving",
-            current: index + 1,
-            total: idsToUnsave.length,
-            unsaved,
-            skipped,
-            kept
-          });
+        if (idsToUnsave.length > 0 && unsaved === 0 && skipped === idsToUnsave.length) {
+          throw new UnsaverError(
+            "Instagram вернул HTTP 404 для всех выбранных публикаций. Проверьте API и сохраните диагностику JSON.",
+            404
+          );
         }
-      }
-
-      if (idsToUnsave.length > 0 && unsaved === 0 && skipped === idsToUnsave.length) {
-        throw new UnsaverError(
-          "Instagram вернул HTTP 404 для всех выбранных публикаций. Проверьте API и сохраните диагностику JSON.",
-          404
-        );
+      } catch (error) {
+        if (error && (typeof error === "object" || typeof error === "function")) {
+          error.unsaved = unsaved;
+          error.skipped = skipped;
+          error.notConfirmed = idsToUnsave.length - unsaved - skipped;
+          error.kept = kept;
+          error.total = ids.length;
+        }
+        throw error;
       }
 
       const result = {
@@ -1130,6 +1159,9 @@
     MAX_GRAPHQL_SCRIPT_REQUESTS,
     DEFAULT_DELAY_MS,
     DEFAULT_LIST_DELAY_MS,
+    FAST_DELAY_MS,
+    FAST_LIST_DELAY_MS,
+    FAST_MAX_REQUESTS_PER_WINDOW,
     PAGE_SIZE,
     MAX_KEEP_COUNT,
     MAX_CONSECUTIVE_NOT_FOUND,
