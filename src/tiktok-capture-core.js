@@ -39,9 +39,13 @@
   ]);
   const SECRET_KEY = /(cookie|authorization|password|secret|token|sessionid|csrf|msToken|X-Bogus|X-Gnarly|X-Dynosaur|verifyFp|secUid|sec_uid|userId|user_id|odinId|odin_id|deviceId|device_id|wid|sid_guard|openId|open_id)/i;
   const PRIVATE_KEY = /(avatar|cover|playAddr|downloadAddr|urlList|\burls?\b|\buri\b|\bsrc(?:Set)?\b|thumbnail|uniqueId|nickname|description|caption|\bdesc\b|\btext\b|email|phone|location|music|challenge|openId|open_id|\buid\b)/i;
-  const MAX_ENTRIES = 400;
+  // A capture is a complete diagnostic artifact, not a rolling window. Keep
+  // every response by default; callers can opt into a bounded recorder for
+  // memory-constrained manual capture, in which case truncation is explicit.
+  const MAX_ENTRIES = Infinity;
   const MAX_BODY_LENGTH = 2 * 1024 * 1024;
   const DEFAULT_PAGE_SIZE = 35;
+  const DEFAULT_MAX_PAGES = 100000;
   const DEFAULT_GET_ATTEMPTS = 4;
   const DEFAULT_RETRY_DELAY_MS = 500;
   const MAX_RETRY_DELAY_MS = 5000;
@@ -808,7 +812,15 @@
       const settings = options || {};
       this.enabled = settings.enabled !== false;
       this.entries = [];
-      this.maxEntries = settings.maxEntries || MAX_ENTRIES;
+      const requestedMaxEntries = Number(settings.maxEntries);
+      this.maxEntries = settings.maxEntries === undefined || requestedMaxEntries === 0
+        ? MAX_ENTRIES
+        : (Number.isFinite(requestedMaxEntries) && requestedMaxEntries > 0
+          ? Math.max(1, Math.floor(requestedMaxEntries))
+          : MAX_ENTRIES);
+      // Host-page requests are recorded by default for manual capture. An
+      // automatic walk records only its own explicitly observed responses.
+      this.captureHostRequests = settings.captureHostRequests !== false;
       this.now = settings.now || Date.now;
       this.truncated = false;
       this.startedAt = new Date(this.now()).toISOString();
@@ -841,6 +853,9 @@
 
     getReport(options) {
       const settings = options || {};
+      const enumeration = settings.enumeration && typeof settings.enumeration === "object"
+        ? settings.enumeration
+        : null;
       const collectionListEntries = this.entries.filter((entry) =>
         entry.path === COLLECTIONS_PATH && entry.request.method === "GET"
       );
@@ -858,20 +873,26 @@
         }
       }
       const needsCollectionItems = !confirmedEmptyCollections;
+      // Capture-only runs never send POST /api/item/collect/. Requiring that
+      // response here made every successful automatic capture look partial.
+      // Removal runs keep the strict default and still require confirmation.
+      const requireRemoval = settings.requireRemoval !== false;
       const required = [
         { path: FAVORITES_PATH, label: "Список избранного" },
         { path: COLLECTIONS_PATH, label: "Список коллекций" },
         ...(needsCollectionItems ? [{ path: COLLECTION_ITEMS_PATH, label: "Содержимое коллекций" }] : []),
-        { path: UNSAVE_PATH, label: "Подтверждение удаления" }
+        ...(requireRemoval ? [{ path: UNSAVE_PATH, label: "Подтверждение удаления" }] : [])
       ];
       const matches = (item, entry) => entry.path === item.path &&
         entry.request.method === (item.path === UNSAVE_PATH ? "POST" : "GET");
       const present = required.filter((item) => this.entries.some((entry) => matches(item, entry)));
       const missing = required.filter((item) => !present.includes(item));
       const requiredEntries = this.entries.filter((entry) =>
-        required.some((item) => entry.path === item.path)
+        !requireRemoval || required.some((item) => entry.path === item.path)
       );
       const invalidRequired = requiredEntries.filter((entry) => !capturedEntryIsSuccessful(entry));
+      const coverageLabels = new Map(required.map((item) => [item.path, item.label]));
+      if (!requireRemoval) coverageLabels.set(UNSAVE_PATH, "Подтверждение удаления");
       const successfulRequired = invalidRequired.length === 0 && required.every((item) => {
         const valid = this.entries.some((entry) => matches(item, entry) && capturedEntryIsSuccessful(entry));
         return item.path === UNSAVE_PATH ? valid : valid && this.entries.some((entry) =>
@@ -881,6 +902,11 @@
       const errors = Array.isArray(settings.errors)
         ? settings.errors.slice(0, 30).map((error) => sanitizeText(error && error.message ? error.message : error))
         : [];
+      const enumerationIncomplete = Boolean(enumeration && (
+        enumeration.complete !== true ||
+        enumeration.favoritesComplete !== true ||
+        (enumeration.favoritesTotal && String(enumeration.favorites) !== String(enumeration.favoritesTotal))
+      ));
       return {
         format: "unsaver-tiktok-capture",
         version: 1,
@@ -891,16 +917,22 @@
           required: required.map((item) => item.label),
           present: present.map((item) => item.label),
           missing: missing.map((item) => item.label),
-          invalid: Array.from(new Set(invalidRequired.map((entry) => {
-            const item = required.find((candidate) => candidate.path === entry.path);
-            return item ? item.label : entry.path;
-          }))),
-          favoritesPages: this.entries.filter((entry) => entry.path === FAVORITES_PATH && entry.request.method === "GET").length,
+          invalid: Array.from(new Set(invalidRequired.map((entry) =>
+            coverageLabels.get(entry.path) || entry.path
+          ))),
+          favoritesPages: enumeration && Number.isFinite(Number(enumeration.favoritesPages))
+            ? Number(enumeration.favoritesPages)
+            : this.entries.filter((entry) => entry.path === FAVORITES_PATH && entry.request.method === "GET").length,
+          ...(enumeration ? {
+            favoritesItems: Number(enumeration.favorites) || 0,
+            favoritesTotal: enumeration.favoritesTotal || "",
+            favoritesComplete: enumeration.favoritesComplete === true
+          } : {}),
           collectionListPages: this.entries.filter((entry) => entry.path === COLLECTIONS_PATH && entry.request.method === "GET").length,
           collectionItemPages: this.entries.filter((entry) => entry.path === COLLECTION_ITEMS_PATH && entry.request.method === "GET").length,
           unsaveRequests: this.entries.filter((entry) => entry.path === UNSAVE_PATH && entry.request.method === "POST").length
         },
-        complete: Boolean(settings.complete && missing.length === 0 && successfulRequired &&
+        complete: Boolean(settings.complete && !enumerationIncomplete && missing.length === 0 && successfulRequired &&
           !this.truncated && !this.entries.some((entry) => entry.response.bodyOmitted) && errors.length === 0),
         truncated: this.truncated,
         omittedBodies: this.entries.filter((entry) => entry.response.bodyOmitted).length,
@@ -1322,16 +1354,39 @@
       collectionListPages: 0,
       collectionItemPages: 0,
       collections: 0,
-      favorites: 0
+      favorites: 0,
+      favoritesTotal: "",
+      favoritesComplete: false
     };
+
+    function pageLimit(total) {
+      const requested = Number(settings.maxPages);
+      if (settings.maxPages !== undefined && Number.isFinite(requested) && requested > 0) {
+        return Math.max(1, Math.floor(requested));
+      }
+      // A non-empty page must contribute at least one new ID (checked below).
+      // Thus a declared total gives a safe, data-derived bound even when the
+      // server returns fewer items per page than requested. Keep a separate
+      // high bound for responses without a usable total.
+      if (total && /^\d+$/.test(total)) {
+        const numericTotal = Number(total);
+        if (Number.isSafeInteger(numericTotal) && numericTotal >= 0 &&
+            numericTotal < Number.MAX_SAFE_INTEGER) {
+          return numericTotal + 1;
+        }
+      }
+      return DEFAULT_MAX_PAGES;
+    }
 
     async function walk(kind, collection) {
       const items = [];
-      const seenCursors = new Set();
+      const seenCursors = new Set(["0"]);
+      const seenItemIds = new Set();
       let cursor = "0";
       let pages = 0;
       let total = "";
-      while (pages < 1000) {
+      let maxPages = pageLimit(total);
+      while (pages < maxPages) {
         if (settings.signal && settings.signal.aborted) throw new CaptureError("Сбор отменён", "CANCELLED");
         const payload = await fetchJson(
           fetchImpl,
@@ -1347,12 +1402,43 @@
             throw new CaptureError("TikTok вернул conflicting totals across pages", "AMBIGUOUS_TOTAL");
           }
           total = page.total;
+          maxPages = pageLimit(total);
+          if (kind === "favorites") summary.favoritesTotal = page.total;
+        }
+
+        // Validate IDs while walking as well as in readIds. Besides rejecting
+        // ambiguous strict responses early, this lets us distinguish a new
+        // page from a server that keeps returning the same items with a new
+        // cursor. Non-strict captures still report INVALID_ITEM in readIds.
+        const pageIds = page.items.map((item) => {
+          if (strict) return kind === "collections" ? strictCollectionId(item) : strictItemId(item);
+          return kind === "collections" ? collectionId(item) : itemId(item);
+        });
+        const idsValid = pageIds.every((id) => Boolean(id));
+        if (page.hasMore) {
+          if (page.items.length === 0) {
+            throw new CaptureError("TikTok вернул пустую страницу с hasMore=true", "EMPTY_PAGE");
+          }
+          if (idsValid && pageIds.every((id) => seenItemIds.has(id))) {
+            throw new CaptureError("TikTok повторяет items без прогресса пагинации", "PAGINATION_STALLED");
+          }
+        }
+        for (const id of pageIds) {
+          if (id) seenItemIds.add(id);
         }
         items.push(...page.items);
         pages += 1;
+        if (kind === "favorites") {
+          for (const id of pageIds) {
+            if (id) savedIds.add(id);
+          }
+          summary.favoritesPages = pages;
+          summary.favorites = savedIds.size;
+          if (page.total) summary.favoritesTotal = page.total;
+        }
         if (settings.onProgress) settings.onProgress({ kind, pages, count: items.length });
         if (!page.hasMore) return { items, pages, total };
-        if (!page.cursor || page.cursor === cursor || seenCursors.has(page.cursor)) {
+        if (!page.cursor || seenCursors.has(page.cursor)) {
           throw new CaptureError("TikTok вернул повторяющийся курсор", "CURSOR_LOOP");
         }
         seenCursors.add(page.cursor);
@@ -1410,6 +1496,12 @@
           throw new CaptureError("TikTok вернул conflicting collection totals", "AMBIGUOUS_TOTAL");
         }
         const expected = metadataTotal || page.total;
+        // Without any declared count, a terminal page does not prove that
+        // inaccessible collection items were not omitted. Removing a saved
+        // link on that basis could delete a post that is still in a collection.
+        if (strict && !expected) {
+          throw new CaptureError(`Не удалось подтвердить полный union коллекции ${index + 1}`, "INCOMPLETE_COLLECTION");
+        }
         if (expected && expected !== String(ids.size)) {
           throw new CaptureError(`Коллекция ${index + 1} прочитана неполностью`, "INCOMPLETE_COLLECTION");
         }
@@ -1423,12 +1515,17 @@
     try {
       const page = await walk("favorites");
       summary.favoritesPages = page.pages;
+      if (page.total) summary.favoritesTotal = page.total;
       const ids = readIds(page.items);
-      if (strict && page.total && page.total !== String(ids.size)) {
-        throw new CaptureError("Список избранного прочитан неполностью", "INCOMPLETE_FAVORITES");
-      }
       for (const id of ids) savedIds.add(id);
       summary.favorites = savedIds.size;
+      // The total is a completeness check in both modes. A non-strict
+      // capture may still return partial diagnostics, but it must never call
+      // a short favorites walk complete merely because hasMore became false.
+      if (page.total && page.total !== String(ids.size)) {
+        throw new CaptureError(`Список избранного прочитан неполностью: получено ${ids.size} из ${page.total}`, "INCOMPLETE_FAVORITES");
+      }
+      summary.favoritesComplete = true;
     } catch (error) {
       if (strict) throw error;
       errors.push(error);
@@ -1489,6 +1586,22 @@
     // a conflicting bd-tt-error-code header makes the answer ambiguous.
     responseStatus(payload, true);
     validateResponseErrorCode(headers, true);
+    if (Object.prototype.hasOwnProperty.call(payload, "extra")) {
+      if (!isRecord(payload.extra)) {
+        throw new CaptureError("TikTok вернул неоднозначный extra envelope", "AMBIGUOUS_RESPONSE");
+      }
+      if (Object.prototype.hasOwnProperty.call(payload.extra, "fatal_item_ids")) {
+        const fatal = payload.extra.fatal_item_ids;
+        if (!Array.isArray(fatal)) {
+          throw new CaptureError("TikTok вернул некорректный fatal_item_ids", "AMBIGUOUS_RESPONSE");
+        }
+        if (fatal.length > 0) {
+          const error = new CaptureError(`TikTok вернул fatal_item_ids: ${fatal.length}`, "TIKTOK_STATUS");
+          error.apiStatus = "FATAL_ITEM";
+          throw error;
+        }
+      }
+    }
     return payload;
   }
 

@@ -260,6 +260,126 @@ test("automatic capture walks every collection and every favorites page without 
   assert.ok(requests.some(({ url }) => url.pathname === Core.COLLECTION_ITEMS_PATH && url.searchParams.get("collectionId") === secondCollection));
 });
 
+test("default recorder retains every response instead of rolling at 400 entries", () => {
+  const recorder = new Core.CaptureRecorder();
+  for (let index = 0; index < 405; index += 1) {
+    recorder.add({
+      url: `https://www.tiktok.com/api/user/collect/item_list/?cursor=${index}`,
+      method: "GET",
+      status: 200,
+      body: JSON.stringify({ statusCode: 0, itemList: [{ id: String(index + 1) }], hasMore: false })
+    });
+  }
+  assert.equal(recorder.entries.length, 405);
+  assert.equal(recorder.truncated, false);
+});
+
+test("automatic capture walks beyond 1000 small pages without POST", async () => {
+  const pageCount = 1001;
+  const totalItems = 12198;
+  const requests = [];
+  const recorded = [];
+  const recorder = new Core.CaptureRecorder();
+  const fetchImpl = async (url, options) => {
+    const parsed = new URL(url);
+    requests.push({ url: parsed, options });
+    if (parsed.pathname === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      const index = Number(parsed.searchParams.get("cursor") || "0");
+      const start = Math.floor(index * totalItems / pageCount);
+      const end = Math.floor((index + 1) * totalItems / pageCount);
+      const itemList = Array.from({ length: end - start }, (_, offset) => ({
+        id: String(start + offset + 1)
+      }));
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList,
+        cursor: String(index + 1),
+        hasMore: index < pageCount - 1,
+        total: String(totalItems)
+      });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  const result = await Core.collectLists({
+    fetchImpl,
+    context: CONTEXT,
+    onResponse: (entry) => {
+      recorded.push(entry);
+      recorder.add(entry);
+    }
+  });
+  assert.equal(result.complete, true);
+  assert.equal(result.favoritesPages, pageCount);
+  assert.equal(result.favorites, totalItems);
+  assert.equal(requests.length, pageCount + 1);
+  assert.equal(recorded.length, pageCount + 1);
+  assert.equal(recorder.entries.length, pageCount + 1);
+  assert.equal(requests.every(({ options }) => options.method === "GET"), true);
+  assert.equal(requests.some(({ url }) => url.pathname === Core.UNSAVE_PATH), false);
+  const report = recorder.getReport({
+    complete: result.complete,
+    requireRemoval: false,
+    enumeration: result
+  });
+  assert.equal(report.complete, true);
+  assert.equal(report.coverage.favoritesPages, pageCount);
+  assert.equal(report.coverage.favoritesItems, totalItems);
+  assert.equal(report.coverage.favoritesTotal, String(totalItems));
+  assert.equal(report.coverage.favoritesComplete, true);
+});
+
+test("capture-only report does not require a removal POST", () => {
+  const recorder = new Core.CaptureRecorder();
+  const add = (path, body) => recorder.add({
+    url: `https://www.tiktok.com${path}`,
+    method: "GET",
+    status: 200,
+    body: JSON.stringify(body)
+  });
+  add(Core.COLLECTIONS_PATH, { statusCode: 0, collectionList: [], hasMore: false });
+  add(Core.FAVORITES_PATH, { statusCode: 0, itemList: [{ id: "7712345678901234567" }], hasMore: false });
+  const report = recorder.getReport({ complete: true, requireRemoval: false });
+  assert.equal(report.complete, true);
+  assert.equal(report.coverage.unsaveRequests, 0);
+  assert.equal(report.coverage.missing.includes("Подтверждение удаления"), false);
+  assert.equal(recorder.getReport({ complete: true }).complete, false);
+  assert.equal(recorder.getReport({
+    complete: true,
+    requireRemoval: false,
+    enumeration: { complete: false, favoritesComplete: false }
+  }).complete, false);
+  assert.equal(recorder.getReport({
+    complete: true,
+    requireRemoval: false,
+    enumeration: { complete: true, favoritesComplete: true, favorites: 1, favoritesTotal: "2" }
+  }).complete, false);
+});
+
+test("automatic capture rejects a short favorites list even when hasMore is false", async () => {
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: "7712345678901234567" }],
+        hasMore: false,
+        total: "2"
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const result = await Core.collectLists({ fetchImpl, context: CONTEXT });
+  assert.equal(result.complete, false);
+  assert.ok(result.errors.some((error) => error.code === "INCOMPLETE_FAVORITES" && /1 из 2/.test(error.message)));
+  assert.deepEqual(result.idsToUnsave, []);
+});
+
 test("TikTok list URLs use browser parameters without inventing signatures", () => {
   const context = {
     ...CONTEXT,
@@ -503,6 +623,47 @@ test("strict removal enumerates private and Download collections before one exac
   assert.equal(requests.every(({ options }) => options.__unsaverCaptureSkipHook === true), true);
 });
 
+test("strict removal refuses deletion when the collection union has no verifiable total", async () => {
+  const collected = "7712345678901234568";
+  const outside = "7712345678901234567";
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [{ collectionId: "7000000000000000001" }],
+        hasMore: false
+      });
+    }
+    if (path === Core.COLLECTION_ITEMS_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: collected }], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: outside }, { id: collected }],
+        hasMore: false
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({
+      fetchImpl,
+      context: { ...CONTEXT, csrfToken: "test-csrf" },
+      confirm: true,
+      delayMs: 0
+    }),
+    (error) => error.code === "INCOMPLETE_COLLECTION"
+  );
+  assert.equal(posts, 0);
+});
+
 test("strict removal reports TikTok status 100001 even when legacy status_code is zero", async () => {
   let posts = 0;
   let favoritesCalls = 0;
@@ -607,6 +768,43 @@ test("strict removal rejects conflicting item IDs and incomplete totals", async 
     );
     assert.equal(posts, 0);
   }
+});
+
+test("strict removal does not retry or count a POST with fatal_item_ids", async () => {
+  const id = "7712345678901234567";
+  assert.doesNotThrow(() => Core.validateUnsaveResponse({
+    statusCode: 0,
+    extra: { fatal_item_ids: [] }
+  }, { "bd-tt-error-code": "0" }));
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id }], hasMore: false });
+    }
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, {
+        statusCode: 0,
+        status_code: 0,
+        extra: { fatal_item_ids: [id] }
+      }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({
+      fetchImpl,
+      context: { ...CONTEXT, csrfToken: "test-csrf" },
+      confirm: true,
+      delayMs: 0
+    }),
+    (error) => error.code === "TIKTOK_STATUS" && error.apiStatus === "FATAL_ITEM" && error.unsaved === 0
+  );
+  assert.equal(posts, 1);
 });
 
 test("strict removal treats a conflicting TikTok header as ambiguous and sends no POST", async () => {

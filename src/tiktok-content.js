@@ -10,7 +10,9 @@
   const state = {
     busy: false,
     complete: false,
+    requireRemoval: true,
     errors: [],
+    lastResult: null,
     controller: null,
     panel: null,
     dismissedPath: ""
@@ -79,7 +81,7 @@
   }
 
   function recordResponse(url, method, response, body, headers, requestBody, bodyOmitted) {
-    if (!recorder.enabled || !Core.isRelevantUrl(url)) return;
+    if (!recorder.enabled || recorder.captureHostRequests === false || !Core.isRelevantUrl(url)) return;
     let contentType = "";
     try {
       contentType = response && response.headers && response.headers.get
@@ -116,8 +118,8 @@
     const wrapped = async function (input, init) {
       const url = requestUrl(input, init);
       const method = requestMethod(input, init);
-      const relevant = recorder.enabled && Core.isRelevantUrl(url) &&
-        !(init && init.__unsaverCaptureSkipHook);
+      const relevant = recorder.enabled && recorder.captureHostRequests !== false &&
+        Core.isRelevantUrl(url) && !(init && init.__unsaverCaptureSkipHook);
       let capturedRequestBody = "";
       if (relevant) {
         try {
@@ -191,7 +193,7 @@
         this.__unsaverTikTokLoadHook = true;
         this.addEventListener("load", () => {
           const info = this.__unsaverTikTokRequest || {};
-          if (!recorder.enabled || !Core.isRelevantUrl(info.url)) return;
+          if (!recorder.enabled || recorder.captureHostRequests === false || !Core.isRelevantUrl(info.url)) return;
           let body = "";
           let bodyOmitted = false;
           try {
@@ -281,7 +283,7 @@
 
     const status = element(
       "p",
-      "Нажмите «Собрать списки» для capture или «Удалить вне коллекций» для отдельной проверки с подтверждением.",
+      "Нажмите «Собрать списки» для capture или «Удалить всё (кроме коллекций)» для отдельной проверки с подтверждением.",
       "unsaver-tiktok-status"
     );
     status.setAttribute("role", "status");
@@ -289,7 +291,7 @@
 
     const actions = element("div", undefined, "unsaver-tiktok-actions");
     const startButton = makeButton("Собрать списки", "unsaver-tiktok-primary");
-    const deleteButton = makeButton("Удалить вне коллекций", "unsaver-tiktok-danger");
+    const deleteButton = makeButton("Удалить всё (кроме коллекций)", "unsaver-tiktok-danger");
     const manualButton = makeButton("Ручная запись", "unsaver-tiktok-secondary");
     const downloadButton = makeButton("Скачать JSON", "unsaver-tiktok-secondary");
     const hideButton = makeButton("Скрыть", "unsaver-tiktok-secondary");
@@ -299,9 +301,9 @@
     const instructions = element("ol", undefined, "unsaver-tiktok-instructions");
     for (const text of [
       "Откройте свой профиль TikTok, не чужой.",
-      "Нажмите «Собрать списки» и подождите окончания automatic-поиска. Эта кнопка только делает GET-запросы и не удаляет посты.",
-      "Если поиск неполный, нажмите «Ручная запись», откройте Favorites → Posts и Collections, откройте каждую папку, включая Download, и доскролльте её до конца.",
-      "Для удаления только постов вне всех папок нажмите «Удалить вне коллекций». Сначала расширение заново прочитает все списки; после вашего подтверждения будут удалены только ID, отсутствующие в union всех коллекций.",
+      "Нажмите «Собрать списки» и подождите: расширение само проходит все страницы favorites и коллекций. Ручной скролл не нужен. Кнопка делает только GET-запросы и не удаляет посты.",
+      "«Ручная запись» доступна только как запасной вариант при явной ошибке TikTok. Если automatic-сбор неполный, JSON останется с complete:false; не выдавайте его за полный.",
+      "Для удаления всех сохранённых постов вне collections нажмите «Удалить всё (кроме коллекций)». Сначала расширение заново прочитает все списки; ID, встречающиеся хотя бы в одной коллекции, будут исключены из списка удаления.",
       "Любой неполный envelope, пагинация или неоднозначный ответ остановит удаление. Для ручного capture удаления можно нажать закладку одного тестового поста в TikTok во время «Ручная запись».",
       "Нажмите «Скачать JSON» и пришлите полученный файл. Cookie и токены в него не попадут."
     ]) {
@@ -339,8 +341,11 @@
     if (state.controller) state.controller.abort();
     recorder.clear();
     recorder.enabled = true;
+    recorder.captureHostRequests = true;
     state.complete = false;
+    state.requireRemoval = false;
     state.errors = [];
+    state.lastResult = null;
     setStatus("Ручная запись включена. Откройте TikTok: Favorites → Posts/Collections, все папки включая Download. Для removal нажмите закладку одного тестового поста.");
     updateButtons();
   }
@@ -350,8 +355,13 @@
     if (state.controller) state.controller.abort();
     recorder.clear();
     recorder.enabled = true;
+    // Only responses from our sequential GET walk belong to this run. TikTok's
+    // own page requests can otherwise duplicate pages and evict earlier ones.
+    recorder.captureHostRequests = false;
     state.complete = false;
+    state.requireRemoval = false;
     state.errors = [];
+    state.lastResult = null;
     state.busy = true;
     state.controller = new AbortController();
     const controller = state.controller;
@@ -365,6 +375,7 @@
         location,
         signal: controller.signal,
         onResponse: (entry) => {
+          if (state.controller !== controller) return;
           recorder.add(entry);
           updateButtons();
         },
@@ -378,18 +389,19 @@
         }
       });
       if (state.controller !== controller) return;
+      state.lastResult = result;
       state.complete = result.complete;
       state.errors = result.errors || [];
       if (result.complete) {
-        setStatus(`Списки собраны: коллекций ${result.collections}, страниц избранного ${result.favoritesPages}. Ничего не удалено. Для удаления вне коллекций используйте отдельную кнопку с подтверждением, затем скачайте JSON.`);
+        setStatus(`Списки собраны автоматически: коллекций ${result.collections}, страниц избранного ${result.favoritesPages}, видео ${result.favorites}${result.favoritesTotal ? ` из ${result.favoritesTotal}` : ""}. Ничего не удалено и POST не отправлялся. Можно скачать JSON.`);
       } else {
-        setStatus(`Сбор частичный: коллекций ${result.collections}, ошибок ${state.errors.length}. Включите «Ручная запись» и откройте непрочитанные папки, затем скачайте частичный JSON.`);
+        setStatus(`Automatic-сбор частичный: коллекций ${result.collections}, избранное ${result.favorites}${result.favoritesTotal ? ` из ${result.favoritesTotal}` : ""} (${result.favoritesPages} стр.), ошибок ${state.errors.length}. JSON будет с complete:false; ничего не удалено. Пришлите его для диагностики.`);
       }
     } catch (error) {
       if (state.controller !== controller) return;
       const message = error && error.name === "CaptureError" && error.code === "CANCELLED"
         ? "Сбор отменён."
-        : `Автоматический сбор не удался: ${error && error.message ? error.message : "неизвестная ошибка"}. Включите «Ручная запись» и откройте нужные разделы TikTok вручную.`;
+        : `Автоматический сбор не удался: ${error && error.message ? error.message : "неизвестная ошибка"}. Ничего не удалено; частичный JSON можно прислать для диагностики.`;
       state.errors = [{ code: error && error.code ? error.code : "CAPTURE_ERROR", message }];
       setStatus(message, true);
     } finally {
@@ -406,8 +418,11 @@
     if (state.controller) state.controller.abort();
     recorder.clear();
     recorder.enabled = true;
+    recorder.captureHostRequests = false;
     state.complete = false;
+    state.requireRemoval = true;
     state.errors = [];
+    state.lastResult = null;
     state.busy = true;
     state.controller = new AbortController();
     const controller = state.controller;
@@ -443,12 +458,13 @@
           return window.confirm(
             `Полный union коллекций получен.\n\n` +
             `Saved ID: ${enumeration.savedIds.length}; ID в коллекциях: ${enumeration.collectionUnionIds.length}; для удаления: ${count}.\n\n` +
-            "Будут удалены только сохранённые посты, отсутствующие во всех коллекциях, включая private и Download. Это изменит ваш аккаунт TikTok и не может быть отменено расширением.\n\n" +
+            "ID из коллекций могут дублироваться в общем списке сохранённых; они исключены из списка удаления. Будут удалены только сохранённые посты, отсутствующие во всех коллекциях, включая private и Download. Это изменит ваш аккаунт TikTok и не может быть отменено расширением.\n\n" +
             "Если ответ TikTok будет неполным или неоднозначным, последующие удаления остановятся. Продолжить?"
           );
         }
       });
       if (state.controller !== controller) return;
+      state.lastResult = result;
       state.complete = true;
       state.errors = [];
       setStatus(result.unsaved === 0
@@ -481,7 +497,12 @@
       return;
     }
     try {
-      const report = recorder.getReport({ complete: state.complete, errors: state.errors });
+      const report = recorder.getReport({
+        complete: state.complete,
+        errors: state.errors,
+        requireRemoval: state.requireRemoval,
+        enumeration: state.lastResult
+      });
       const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -492,7 +513,7 @@
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setStatus(`Файл сохранён (${recorder.entries.length} записей). Пришлите его здесь; cookie и токены уже удалены.`);
+      setStatus(`Файл сохранён (${recorder.entries.length} записей, ${report.complete ? "complete:true" : "complete:false"}). Пришлите его здесь; cookie и токены уже удалены.`);
     } catch (error) {
       setStatus(`Не удалось сохранить JSON: ${error && error.message ? error.message : "ошибка"}`, true);
     }
