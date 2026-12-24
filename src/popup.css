@@ -1,0 +1,138 @@
+:root {
+  color-scheme: light;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #ffffff;
+  color: #262626;
+}
+
+body {
+  width: 340px;
+  margin: 0;
+}
+
+main {
+  padding: 20px;
+}
+
+h1 {
+  margin: 0 0 6px;
+  font-size: 22px;
+}
+
+.description,
+.hint,
+.warning,
+.settings-status {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.description {
+  margin: 0 0 18px;
+  color: #737373;
+}
+
+.field {
+  margin-bottom: 16px;
+}
+
+label,
+legend {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.number-input {
+  width: 120px;
+  min-height: 36px;
+  padding: 6px 8px;
+  border: 1px solid #dbdbdb;
+  border-radius: 7px;
+  font: inherit;
+}
+
+.keep-settings {
+  margin: 0 0 10px;
+  padding: 12px;
+  border: 1px solid #efefef;
+  border-radius: 9px;
+}
+
+.keep-settings legend {
+  padding: 0 4px;
+}
+
+.count-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.count-row label {
+  margin: 0;
+  font-weight: 400;
+}
+
+.count-row .number-input {
+  width: 100px;
+}
+
+.hint {
+  margin: 8px 0 12px;
+  color: #8e8e8e;
+}
+
+.settings-status {
+  min-height: 17px;
+  margin: 7px 0 10px;
+  color: #737373;
+}
+
+.settings-status.error {
+  color: #c13584;
+}
+
+.save-button {
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 7px;
+  background: #ed4956;
+  color: #ffffff;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+}
+
+.save-button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.instructions {
+  margin: 16px 0;
+  padding-left: 20px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+code {
+  overflow-wrap: anywhere;
+}
+
+a {
+  color: #0095f6;
+  font-size: 13px;
+}
+
+.warning {
+  margin: 16px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid #efefef;
+  color: #8e8e8e;
+}

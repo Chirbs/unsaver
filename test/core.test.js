@@ -1,0 +1,227 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const Core = require("../src/core.js");
+
+function jsonResponse(status, payload, headers) {
+  const responseHeaders = Object.fromEntries(
+    Object.entries(headers || {}).map(([key, value]) => [key.toLowerCase(), value])
+  );
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    headers: { get: (name) => responseHeaders[name.toLowerCase()] || null },
+    text: async () => (typeof payload === "string" ? payload : JSON.stringify(payload))
+  };
+}
+
+function clientWithFetch(fetchImpl, options) {
+  return new Core.UnsaverClient({
+    fetchImpl,
+    getCsrfToken: () => "test-csrf",
+    delayMs: 0,
+    maxRequestsPerWindow: 1000,
+    sleepImpl: async () => {},
+    ...options
+  });
+}
+
+test("readCookie reads and decodes a cookie without losing equals signs", () => {
+  assert.equal(
+    Core.readCookie("csrftoken", "sessionid=secret; csrftoken=abc%3D123%3D; other=x"),
+    "abc=123="
+  );
+  assert.equal(Core.readCookie("missing", "a=b"), "");
+});
+
+test("extractMediaId supports current and GraphQL-shaped saved items", () => {
+  assert.equal(Core.extractMediaId({ media: { pk: 123456, id: "123456_789" } }), "123456");
+  assert.equal(Core.extractMediaId({ node: { id: "987654" } }), "987654");
+  assert.equal(Core.extractMediaId({ media_id: "555" }), "555");
+  assert.equal(Core.extractMediaId({ media: null }), "");
+});
+
+test("parseSavedPage reads items and a next cursor", () => {
+  const parsed = Core.parseSavedPage({
+    items: [{ media: { pk: 1 } }],
+    more_available: true,
+    next_max_id: "cursor-1"
+  });
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.nextMaxId, "cursor-1");
+  assert.equal(parsed.hasMore, true);
+});
+
+test("parseSavedPage reads GraphQL edges and page info", () => {
+  const parsed = Core.parseSavedPage({
+    data: {
+      user: {
+        edge_saved_media: {
+          edges: [{ node: { id: "42" } }],
+          page_info: { has_next_page: false, end_cursor: "done" }
+        }
+      }
+    }
+  });
+  assert.equal(Core.extractMediaId(parsed.items[0]), "42");
+  assert.equal(parsed.hasMore, false);
+});
+
+test("parseSavedPage accepts a plain array response", () => {
+  const parsed = Core.parseSavedPage([{ id: "77" }]);
+  assert.equal(parsed.items.length, 1);
+  assert.equal(Core.extractMediaId(parsed.items[0]), "77");
+  assert.equal(parsed.hasMore, false);
+});
+
+test("selectIdsToUnsave keeps independently selectable first and last ranges", () => {
+  const ids = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 0, 0), ids);
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 2, 0), ["3", "4", "5", "6", "7", "8", "9", "10"]);
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 0, 2), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 2, 2), ["3", "4", "5", "6", "7", "8"]);
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 8, 8), []);
+  assert.deepEqual(Core.selectIdsToUnsave(ids, 20, 20), []);
+  assert.deepEqual(Core.selectIdsToUnsave([], 0, 0), []);
+});
+
+test("run lists every page and unsaves each unique media id", async () => {
+  const requests = [];
+  const client = clientWithFetch(async (url, options) => {
+    requests.push({ url, options });
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      if (url.includes("max_id=cursor-1")) {
+        return jsonResponse(200, {
+          items: [{ media: { pk: 222 } }, { media: { pk: 111 } }],
+          more_available: false
+        });
+      }
+      return jsonResponse(200, {
+        items: [{ media: { pk: 111 } }],
+        more_available: true,
+        next_max_id: "cursor-1"
+      });
+    }
+    return jsonResponse(200, { status: "ok" });
+  });
+
+  const result = await client.run();
+  assert.deepEqual(result, { total: 2, remove: 2, kept: 0, unsaved: 2, skipped: 0 });
+  assert.equal(requests.length, 4);
+  assert.match(requests[0].url, /page_size=50/);
+  assert.match(requests[1].url, /max_id=cursor-1/);
+  assert.match(requests[2].url, /\/api\/v1\/web\/save\/111\/unsave\/$/);
+  assert.match(requests[3].url, /\/api\/v1\/web\/save\/222\/unsave\/$/);
+  assert.equal(requests[2].options.method, "POST");
+  assert.equal(requests[2].options.headers["x-csrftoken"], "test-csrf");
+  assert.equal(requests[2].options.credentials, "include");
+});
+
+test("run unsaves only the middle when first and last items are kept", async () => {
+  const unsavedIds = [];
+  const client = clientWithFetch(async (url) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, {
+        items: [1, 2, 3, 4, 5].map((id) => ({ media: { pk: id } })),
+        more_available: false
+      });
+    }
+    const match = url.match(/\/save\/(\d+)\/unsave\/$/);
+    unsavedIds.push(match[1]);
+    return jsonResponse(200, { status: "ok" });
+  }, { keepFirst: 1, keepLast: 1 });
+
+  const result = await client.run();
+  assert.deepEqual(unsavedIds, ["2", "3", "4"]);
+  assert.deepEqual(result, { total: 5, remove: 3, kept: 2, unsaved: 3, skipped: 0 });
+});
+
+test("pace applies the configured delay between requests", async () => {
+  let now = 0;
+  const sleeps = [];
+  const client = clientWithFetch(async (url) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, {
+        items: [{ media: { pk: 111 } }, { media: { pk: 222 } }],
+        more_available: false
+      });
+    }
+    return jsonResponse(200, { status: "ok" });
+  }, {
+    delayMs: 100,
+    now: () => now,
+    sleepImpl: async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+    }
+  });
+
+  await client.run();
+  assert.deepEqual(sleeps, [100, 100]);
+});
+
+test("pace enforces the rolling request window", async () => {
+  let now = 0;
+  const sleeps = [];
+  const client = clientWithFetch(async (url) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, {
+        items: [{ media: { pk: 111 } }, { media: { pk: 222 } }],
+        more_available: false
+      });
+    }
+    return jsonResponse(200, { status: "ok" });
+  }, {
+    delayMs: 0,
+    maxRequestsPerWindow: 2,
+    windowMs: 1000,
+    now: () => now,
+    sleepImpl: async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+    }
+  });
+
+  await client.run();
+  assert.deepEqual(sleeps, [1001]);
+});
+
+test("run stops on a cancelled client", async () => {
+  const client = clientWithFetch(async () => jsonResponse(200, { items: [] }));
+  client.cancel();
+  await assert.rejects(() => client.run(), (error) => error.name === "CancelledError");
+});
+
+test("a 429 response is retried after the requested backoff", async () => {
+  const sleeps = [];
+  let feedRequests = 0;
+  const client = clientWithFetch(async () => {
+    feedRequests += 1;
+    if (feedRequests === 1) return jsonResponse(429, { message: "slow down" }, { "Retry-After": "0" });
+    return jsonResponse(200, { items: [] });
+  }, {
+    sleepImpl: async (ms) => sleeps.push(ms)
+  });
+
+  const result = await client.run();
+  assert.deepEqual(result, { total: 0, remove: 0, kept: 0, unsaved: 0, skipped: 0 });
+  assert.equal(feedRequests, 2);
+  assert.deepEqual(sleeps, [5000]);
+});
+
+test("normalizeDelay keeps UI values bounded", () => {
+  assert.equal(Core.normalizeDelay("1500"), 1500);
+  assert.equal(Core.normalizeDelay(-10), 0);
+  assert.equal(Core.normalizeDelay("not-a-number"), Core.DEFAULT_DELAY_MS);
+  assert.equal(Core.normalizeDelay(100000), 60000);
+});
+
+test("normalizeCount accepts zero and bounds saved settings", () => {
+  assert.equal(Core.normalizeCount(0), 0);
+  assert.equal(Core.normalizeCount("20"), 20);
+  assert.equal(Core.normalizeCount(20.9), 20);
+  assert.equal(Core.normalizeCount(-1), 0);
+  assert.equal(Core.normalizeCount("invalid"), 0);
+  assert.equal(Core.normalizeCount(100000000), Core.MAX_KEEP_COUNT);
+});
