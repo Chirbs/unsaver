@@ -880,6 +880,106 @@ test("delete-all removes every favorite without requesting collections", async (
   assert.equal(report.complete, true);
 });
 
+test("delete-all uses retrieved favorites after a missing list envelope", async () => {
+  const first = "7712345678901234567";
+  const second = "7712345678901234568";
+  const posted = [];
+  let favoritesCalls = 0;
+  let confirmed = false;
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.COLLECTIONS_PATH || parsed.pathname === Core.COLLECTION_ITEMS_PATH) {
+      throw new Error("delete-all must not request collections");
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      favoritesCalls += 1;
+      if (favoritesCalls === 1) {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: [{ id: first }, { id: second }],
+          cursor: "30",
+          hasMore: true,
+          total: "3"
+        });
+      }
+      // Same shape as the supplied capture: status 0, a new cursor and
+      // hasMore=true, but no itemList envelope.
+      return jsonResponse(200, {
+        statusCode: 0,
+        status_code: 0,
+        cursor: "60",
+        hasMore: true,
+        total: "3"
+      });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  const result = await Core.removeAllFavorites({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    delayMs: 0,
+    confirm: (enumeration) => {
+      confirmed = true;
+      assert.equal(enumeration.complete, false);
+      assert.equal(enumeration.favoritesTotal, "3");
+      assert.deepEqual(enumeration.savedIds, [first, second]);
+      assert.deepEqual(enumeration.idsToUnsave, [first, second]);
+      assert.ok(enumeration.errors.some((error) => error.code === "MISSING_ENVELOPE"));
+      return true;
+    }
+  });
+  assert.equal(confirmed, true);
+  assert.equal(favoritesCalls, 2);
+  assert.equal(result.unsaved, 2);
+  assert.equal(result.complete, false);
+  assert.deepEqual(posted, [first, second]);
+});
+
+test("delete-all uses retrieved favorites after a favorites total mismatch", async () => {
+  const first = "7712345678901234567";
+  const posted = [];
+  let confirmed = false;
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.COLLECTIONS_PATH || parsed.pathname === Core.COLLECTION_ITEMS_PATH) {
+      throw new Error("delete-all must not request collections");
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: first }],
+        hasMore: false,
+        total: "2"
+      });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  const result = await Core.removeAllFavorites({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    delayMs: 0,
+    confirm: (enumeration) => {
+      confirmed = true;
+      assert.equal(enumeration.complete, false);
+      assert.deepEqual(enumeration.idsToUnsave, [first]);
+      assert.ok(enumeration.errors.some((error) => error.code === "INCOMPLETE_FAVORITES"));
+      return true;
+    }
+  });
+  assert.equal(confirmed, true);
+  assert.equal(result.unsaved, 1);
+  assert.equal(result.complete, false);
+  assert.deepEqual(posted, [first]);
+});
+
 test("best-effort skips TikTok 100001 from a collection and deletes unconfirmed IDs", async () => {
   const outside = "7712345678901234567";
   const inGoodCollection = "7712345678901234568";
