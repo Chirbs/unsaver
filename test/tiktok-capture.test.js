@@ -498,6 +498,7 @@ test("strict TikTok removal exhausts bounded GET retries without sending POST", 
       fetchImpl,
       context: CONTEXT,
       confirm: true,
+      bestEffort: false,
       delayMs: 0,
       getAttempts: 2,
       retryDelayMs: 0,
@@ -819,6 +820,225 @@ test("best-effort keeps partial collection IDs when a later page has no list", a
   assert.deepEqual(posted, [outside]);
 });
 
+test("delete-all removes every favorite without requesting collections", async () => {
+  const ids = ["7712345678901234567", "7712345678901234568", "7712345678901234569"];
+  const requests = [];
+  const posted = [];
+  const recorder = new Core.CaptureRecorder({ enabled: true });
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    requests.push(parsed);
+    if (parsed.pathname === Core.COLLECTIONS_PATH || parsed.pathname === Core.COLLECTION_ITEMS_PATH) {
+      throw new Error("delete-all must not request collections");
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      if ((parsed.searchParams.get("cursor") || "0") === "0") {
+        return jsonResponse(200, {
+          statusCode: 0,
+          itemList: [{ id: ids[0] }, { id: ids[1] }],
+          cursor: "30",
+          hasMore: true
+        });
+      }
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: ids[2] }], hasMore: false });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  let confirmed = false;
+  const result = await Core.removeAllFavorites({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    delayMs: 0,
+    onResponse: (entry) => recorder.add(entry),
+    confirm: (enumeration) => {
+      confirmed = true;
+      assert.deepEqual(enumeration.idsToUnsave, ids);
+      assert.deepEqual(enumeration.collectionUnionIds, []);
+      return true;
+    }
+  });
+  assert.equal(confirmed, true);
+  assert.equal(result.unsaved, 3);
+  assert.equal(result.skipped, 0);
+  assert.equal(result.complete, true);
+  assert.deepEqual(posted, ids);
+  assert.equal(requests.filter((url) => url.pathname === Core.FAVORITES_PATH).length, 2);
+  assert.equal(requests.some((url) => url.pathname === Core.COLLECTIONS_PATH || url.pathname === Core.COLLECTION_ITEMS_PATH), false);
+  const report = recorder.getReport({
+    complete: result.complete,
+    enumeration: result,
+    errors: result.errors,
+    requireRemoval: true,
+    requireCollections: false
+  });
+  assert.deepEqual(report.coverage.required, ["Список избранного", "Подтверждение удаления"]);
+  assert.equal(report.coverage.missing.includes("Список коллекций"), false);
+  assert.equal(report.complete, true);
+});
+
+test("best-effort skips TikTok 100001 from a collection and deletes unconfirmed IDs", async () => {
+  const outside = "7712345678901234567";
+  const inGoodCollection = "7712345678901234568";
+  const inFailedCollection = "7712345678901234569";
+  const posted = [];
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        collectionList: [
+          { collectionId: "7000000000000000001", total: "1" },
+          { collectionId: "7000000000000000002", total: "1" }
+        ],
+        hasMore: false
+      });
+    }
+    if (parsed.pathname === Core.COLLECTION_ITEMS_PATH) {
+      if (parsed.searchParams.get("collectionId") === "7000000000000000001") {
+        return jsonResponse(200, { statusCode: 0, itemList: [{ id: inGoodCollection }], hasMore: false });
+      }
+      return jsonResponse(200, { statusCode: 100001, status_code: 0, cursor: "0", hasMore: false });
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      return jsonResponse(200, {
+        statusCode: 0,
+        itemList: [{ id: outside }, { id: inGoodCollection }, { id: inFailedCollection }],
+        hasMore: false
+      });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  const result = await Core.removeOutsideCollections({
+    fetchImpl,
+    context: { ...CONTEXT, csrfToken: "test-csrf" },
+    delayMs: 0,
+    confirm: (enumeration) => {
+      assert.deepEqual(enumeration.collectionUnionIds, [inGoodCollection]);
+      assert.deepEqual(enumeration.idsToUnsave, [outside, inFailedCollection]);
+      return true;
+    }
+  });
+  assert.equal(result.unsaved, 2);
+  assert.equal(result.skipped, 0);
+  assert.equal(result.complete, false);
+  assert.ok(result.errors.some((error) => error.code === "TIKTOK_STATUS" && /100001/.test(error.message)));
+  assert.deepEqual(posted, [outside, inFailedCollection]);
+});
+
+test("delete-all stops after a failed POST without retrying it", async () => {
+  const first = "7712345678901234567";
+  const second = "7712345678901234568";
+  const posted = [];
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.COLLECTIONS_PATH || parsed.pathname === Core.COLLECTION_ITEMS_PATH) {
+      throw new Error("delete-all must not request collections");
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: first }, { id: second }], hasMore: false });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      const id = parsed.searchParams.get("itemId");
+      posted.push(id);
+      if (id === first) return jsonResponse(200, { statusCode: 100001, status_code: 0 });
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  await assert.rejects(
+    () => Core.removeAllFavorites({
+      fetchImpl,
+      context: { ...CONTEXT, csrfToken: "test-csrf" },
+      confirm: true,
+      delayMs: 0
+    }),
+    (error) => {
+      assert.equal(error.code, "TIKTOK_STATUS");
+      assert.match(error.message, /100001/);
+      assert.equal(error.unsaved, 0);
+      assert.equal(error.remaining, 2);
+      return true;
+    }
+  );
+  assert.deepEqual(posted, [first]);
+});
+
+test("best-effort still stops when favorites itself returns TikTok 100001", async () => {
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === Core.COLLECTIONS_PATH) {
+      return jsonResponse(200, { statusCode: 0, collectionList: [], hasMore: false });
+    }
+    if (path === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 100001, status_code: 0, itemList: [], hasMore: false });
+    }
+    if (path === Core.UNSAVE_PATH) {
+      posts += 1;
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  await assert.rejects(
+    () => Core.removeOutsideCollections({
+      fetchImpl,
+      context: { ...CONTEXT, csrfToken: "test-csrf" },
+      confirm: true,
+      delayMs: 0
+    }),
+    (error) => error.code === "TIKTOK_STATUS" && /100001/.test(error.message)
+  );
+  assert.equal(posts, 0);
+});
+
+test("delete-all cancellation stops later POSTs and reports confirmed progress", async () => {
+  const first = "7712345678901234567";
+  const second = "7712345678901234568";
+  const posted = [];
+  const controller = new AbortController();
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === Core.COLLECTIONS_PATH || parsed.pathname === Core.COLLECTION_ITEMS_PATH) {
+      throw new Error("delete-all must not request collections");
+    }
+    if (parsed.pathname === Core.FAVORITES_PATH) {
+      return jsonResponse(200, { statusCode: 0, itemList: [{ id: first }, { id: second }], hasMore: false });
+    }
+    if (parsed.pathname === Core.UNSAVE_PATH) {
+      posted.push(parsed.searchParams.get("itemId"));
+      return jsonResponse(200, { statusCode: 0 }, { "bd-tt-error-code": "0" });
+    }
+    throw new Error(`unexpected ${parsed.pathname}`);
+  };
+  await assert.rejects(
+    () => Core.removeAllFavorites({
+      fetchImpl,
+      context: { ...CONTEXT, csrfToken: "test-csrf" },
+      signal: controller.signal,
+      confirm: true,
+      delayMs: 0,
+      onProgress: (update) => {
+        if (update.stage === "unsaving") controller.abort();
+      }
+    }),
+    (error) => {
+      assert.equal(error.code, "CANCELLED");
+      assert.equal(error.unsaved, 1);
+      assert.equal(error.remaining, 1);
+      return true;
+    }
+  );
+  assert.deepEqual(posted, [first]);
+});
+
 test("strict removal reports TikTok status 100001 even when legacy status_code is zero", async () => {
   let posts = 0;
   let favoritesCalls = 0;
@@ -855,6 +1075,7 @@ test("strict removal reports TikTok status 100001 even when legacy status_code i
       fetchImpl,
       context: CONTEXT,
       confirm: true,
+      bestEffort: false,
       delayMs: 0,
       getAttempts: 1,
       retryDelayMs: 0
@@ -885,7 +1106,7 @@ test("strict removal stops before POST when pagination or expected envelope is i
       throw new Error(`unexpected ${path}`);
     };
     await assert.rejects(
-      () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+      () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, bestEffort: false, delayMs: 0 }),
       (error) => error.code === "UNKNOWN_PAGINATION"
     );
     assert.equal(posts, 0);
@@ -918,7 +1139,7 @@ test("strict removal rejects conflicting item IDs and incomplete totals", async 
       throw new Error(`unexpected ${path}`);
     };
     await assert.rejects(
-      () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+      () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, bestEffort: false, delayMs: 0 }),
       (error) => error.code === item.code
     );
     assert.equal(posts, 0);
@@ -955,6 +1176,7 @@ test("strict removal does not retry or count a POST with fatal_item_ids", async 
       fetchImpl,
       context: { ...CONTEXT, csrfToken: "test-csrf" },
       confirm: true,
+      bestEffort: false,
       delayMs: 0
     }),
     (error) => error.code === "TIKTOK_STATUS" && error.apiStatus === "FATAL_ITEM" && error.unsaved === 0
@@ -982,7 +1204,7 @@ test("strict removal treats a conflicting TikTok header as ambiguous and sends n
     throw new Error(`unexpected ${path}`);
   };
   await assert.rejects(
-    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, bestEffort: false, delayMs: 0 }),
     (error) => error.code === "TIKTOK_HEADER_ERROR"
   );
   assert.equal(posts, 0);
@@ -1008,7 +1230,7 @@ test("an ambiguous removal response stops all later POSTs and reports confirmed 
     throw new Error(`unexpected ${parsed.pathname}`);
   };
   await assert.rejects(
-    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, bestEffort: false, delayMs: 0 }),
     (error) => {
       assert.equal(error.code, "MISSING_ENVELOPE");
       assert.equal(error.unsaved, 1);
@@ -1151,7 +1373,7 @@ test("strict removal rejects conflicting collection metadata totals", async () =
     throw new Error(`unexpected ${path}`);
   };
   await assert.rejects(
-    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, delayMs: 0 }),
+    () => Core.removeOutsideCollections({ fetchImpl, context: CONTEXT, confirm: true, bestEffort: false, delayMs: 0 }),
     (error) => error.code === "AMBIGUOUS_COLLECTION"
   );
   assert.equal(posts, 0);
