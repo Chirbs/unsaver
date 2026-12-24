@@ -937,7 +937,7 @@
         truncated: this.truncated,
         omittedBodies: this.entries.filter((entry) => entry.response.bodyOmitted).length,
         errors,
-        privacy: "Cookies, authorization headers, tokens, signed URLs, profile identifiers and personal metadata are redacted. Numeric item and collection IDs are retained only as opaque API identifiers. Capture itself performs no deletion; removal requires explicit confirmation and a complete collection union."
+        privacy: "Cookies, authorization headers, tokens, signed URLs, profile identifiers and personal metadata are redacted. Numeric item and collection IDs are retained only as opaque API identifiers. Capture itself performs no deletion; removal requires explicit confirmation. Best-effort removal may use a partial collection union and can affect collection membership."
       };
     }
   }
@@ -1335,6 +1335,7 @@
   async function collectLists(options) {
     const settings = options || {};
     const strict = settings.strict === true;
+    const bestEffort = settings.bestEffort === true;
     const fetchImpl = settings.fetchImpl || ((...args) => globalThis.fetch(...args));
     const context = settings.context ? { ...settings.context } : extractContext(
       settings.document || (typeof document !== "undefined" ? document : null),
@@ -1452,7 +1453,11 @@
       const page = await walk("collections");
       summary.collectionListPages = page.pages;
       if (strict && page.total && page.total !== String(new Set(page.items.map((item) => strictCollectionId(item))).size)) {
-        throw new CaptureError("Список коллекций прочитан неполностью", "INCOMPLETE_COLLECTION_LIST");
+        const error = new CaptureError("Список коллекций прочитан неполностью", "INCOMPLETE_COLLECTION_LIST");
+        if (!bestEffort) throw error;
+        // Best-effort removal deliberately uses the IDs that were returned.
+        // Keep the warning in the report instead of blocking every POST.
+        errors.push(error);
       }
       const seen = new Set();
       for (const collection of page.items) {
@@ -1491,21 +1496,28 @@
         const page = await walk("collectionItems", collection);
         summary.collectionItemPages += page.pages;
         const ids = readIds(page.items);
+        // Retain every valid ID returned by the server, even when its declared
+        // total is missing or inconsistent. Best-effort removal intentionally
+        // accepts the risk that an omitted item belongs to a collection.
+        for (const id of ids) collectionItemIds.add(id);
         const metadataTotal = strict ? collectionTotal(collection) : exactId(collection && collection.total);
         if (strict && metadataTotal && page.total && metadataTotal !== page.total) {
           throw new CaptureError("TikTok вернул conflicting collection totals", "AMBIGUOUS_TOTAL");
         }
         const expected = metadataTotal || page.total;
-        // Without any declared count, a terminal page does not prove that
-        // inaccessible collection items were not omitted. Removing a saved
-        // link on that basis could delete a post that is still in a collection.
         if (strict && !expected) {
-          throw new CaptureError(`Не удалось подтвердить полный union коллекции ${index + 1}`, "INCOMPLETE_COLLECTION");
+          const error = new CaptureError(`Не удалось подтвердить полный union коллекции ${index + 1}`, "INCOMPLETE_COLLECTION");
+          if (!bestEffort) throw error;
+          errors.push(error);
         }
         if (expected && expected !== String(ids.size)) {
-          throw new CaptureError(`Коллекция ${index + 1} прочитана неполностью`, "INCOMPLETE_COLLECTION");
+          const error = new CaptureError(
+            `Коллекция ${index + 1}: получено ${ids.size} из ${expected} элементов; пагинация завершена, но union неполный`,
+            "INCOMPLETE_COLLECTION"
+          );
+          if (!bestEffort) throw error;
+          errors.push(error);
         }
-        for (const id of ids) collectionItemIds.add(id);
       } catch (error) {
         if (strict) throw error;
         errors.push(error);
@@ -1539,7 +1551,7 @@
       collectionIds: Array.from(collectionIds),
       collectionItemIds: Array.from(collectionItemIds),
       collectionUnionIds: Array.from(collectionItemIds),
-      idsToUnsave: complete ? selectIdsOutsideCollections(savedIds, collectionItemIds) : [],
+      idsToUnsave: complete || bestEffort ? selectIdsOutsideCollections(savedIds, collectionItemIds) : [],
       errors: errors.map((error) => ({
         code: error.code || "CAPTURE_ERROR",
         message: error.message || "Ошибка сбора"
@@ -1548,13 +1560,21 @@
   }
 
   async function enumerateForUnsave(options) {
-    const result = await collectLists({ ...(options || {}), strict: true });
+    const settings = options || {};
+    // Removal is explicitly best-effort by default at the user's request.
+    // Callers that need the old fail-closed behavior can pass bestEffort:false.
+    const bestEffort = settings.bestEffort !== false;
+    const result = await collectLists({ ...settings, strict: true, bestEffort });
     if (!result.complete) {
-      throw new CaptureError("Полный union коллекций не получен; удаление запрещено", "INCOMPLETE_ENUMERATION");
+      const onlyCollectionTotalsIncomplete = result.errors.every((error) =>
+        error.code === "INCOMPLETE_COLLECTION" || error.code === "INCOMPLETE_COLLECTION_LIST"
+      );
+      if (!bestEffort || !onlyCollectionTotalsIncomplete) {
+        throw new CaptureError("Полный union коллекций не получен; удаление запрещено", "INCOMPLETE_ENUMERATION");
+      }
     }
     return {
       ...result,
-      complete: true,
       idsToUnsave: selectIdsOutsideCollections(result.savedIds, result.collectionItemIds)
     };
   }
@@ -1684,9 +1704,9 @@
       if (settings.location) assertOwnProfile(context, settings.location);
     };
 
-    // This completes every GET before the confirmation callback and before
-    // the first POST. Thus a missing page/envelope can never cause a partial
-    // deletion based on an incomplete collection union.
+    // This completes the GET walk before confirmation and before the first
+    // POST. Best-effort mode may use partial collection data, but no POST is
+    // sent until the user has explicitly confirmed that risk.
     const enumeration = await enumerateForUnsave({ ...settings, context });
     assertCurrentProfile();
     const ids = enumeration.idsToUnsave.slice();
