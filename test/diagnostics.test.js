@@ -112,7 +112,13 @@ test("core sends sanitized request diagnostics without exposing CSRF", async () 
       if (url.includes("/api/v1/feed/saved/posts/")) {
         return response(200, { items: [{ media: { pk: 123 } }], more_available: false });
       }
-      return response(200, { status: "ok" });
+      return response(200, { data: { xig_media_unsave: { media: { id: "123_456" } } } });
+    },
+    graphqlContext: {
+      docId: "123456789012345",
+      actorId: "17841400123456789",
+      lsd: "test-lsd",
+      dtsg: "test-dtsg"
     },
     getCsrfToken: () => "super-secret-csrf",
     delayMs: 0,
@@ -130,4 +136,62 @@ test("core sends sanitized request diagnostics without exposing CSRF", async () 
   assert.equal(report.summary.byStatus["200"], 2);
   assert.equal(serialized.includes("super-secret-csrf"), false);
   assert.equal(serialized.includes("123"), false);
+});
+
+test("GraphQL response bodies and error messages never expose IDs or tokens", () => {
+  const collector = new Diagnostics.DiagnosticsCollector({ now: () => 0 });
+  const exactId = "3512345678901234567";
+  const success = collector.begin({
+    kind: "unsave",
+    method: "POST",
+    url: "https://www.instagram.com/api/graphql",
+    mediaId: exactId,
+    headerNames: ["x-fb-lsd", "content-type"]
+  });
+  collector.finish(success, {
+    status: 200,
+    contentType: "application/json",
+    body: `for (;;);{"data":{"xig_media_unsave":{"media":{"id":"${exactId}_123"}}}}`
+  });
+  const failure = collector.begin({
+    kind: "unsave",
+    method: "POST",
+    url: "https://www.instagram.com/api/graphql",
+    mediaId: exactId
+  });
+  collector.finish(failure, {
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ errors: [{ message: "media 777 failed", fb_dtsg: "secret-dtsg" }] })
+  });
+
+  const report = collector.getReport();
+  const serialized = JSON.stringify(report);
+  assert.equal(serialized.includes(exactId), false);
+  assert.equal(serialized.includes("777"), false);
+  assert.equal(serialized.includes("secret-dtsg"), false);
+  assert.equal(serialized.includes("x-fb-lsd"), false);
+  assert.match(report.events[0].bodyPreview, /unsave response omitted/);
+  assert.match(report.events[1].bodyPreview, /GraphQL error omitted/);
+});
+
+test("script discovery responses are bounded and omitted from diagnostics", () => {
+  const collector = new Diagnostics.DiagnosticsCollector({ now: () => 0 });
+  const token = collector.begin({
+    kind: "config",
+    method: "GET",
+    url: "https://static.cdninstagram.com/bundle.js?private=secret-query",
+    headerNames: []
+  });
+  collector.finish(token, {
+    status: 200,
+    contentType: "application/javascript",
+    body: "__d(\"PolarisAPIUnsavePostMutation_instagramRelayOperation\", secret-source)"
+  });
+  const report = collector.getReport();
+  const serialized = JSON.stringify(report);
+  assert.equal(report.summary.byKind.config, 1);
+  assert.equal(serialized.includes("secret-source"), false);
+  assert.equal(serialized.includes("secret-query"), false);
+  assert.match(report.events[0].bodyPreview, /script response omitted/);
 });
