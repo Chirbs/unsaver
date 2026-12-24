@@ -41,6 +41,10 @@
   const PRIVATE_KEY = /(avatar|cover|playAddr|downloadAddr|urlList|\burls?\b|\buri\b|\bsrc(?:Set)?\b|thumbnail|uniqueId|nickname|description|caption|\bdesc\b|\btext\b|email|phone|location|music|challenge|openId|open_id|\buid\b)/i;
   const MAX_ENTRIES = 400;
   const MAX_BODY_LENGTH = 2 * 1024 * 1024;
+  const DEFAULT_PAGE_SIZE = 35;
+  const DEFAULT_GET_ATTEMPTS = 4;
+  const DEFAULT_RETRY_DELAY_MS = 500;
+  const MAX_RETRY_DELAY_MS = 5000;
 
   class CaptureError extends Error {
     constructor(message, code) {
@@ -862,31 +866,78 @@
 
   function normalizePageSize(value) {
     const number = Number(value);
-    if (!Number.isFinite(number)) return 35;
+    if (!Number.isFinite(number)) return DEFAULT_PAGE_SIZE;
     return Math.min(35, Math.max(1, Math.floor(number)));
   }
 
+  function browserParameterContext(context) {
+    const settings = context || {};
+    const nav = typeof globalThis.navigator === "object" && globalThis.navigator
+      ? globalThis.navigator
+      : {};
+    const screen = typeof globalThis.screen === "object" && globalThis.screen
+      ? globalThis.screen
+      : {};
+    const cookieString = settings.cookieString ||
+      (typeof document !== "undefined" && document.cookie ? document.cookie : "");
+    const region = String(readCookie("store-country-code", cookieString) || settings.region || "US").toUpperCase();
+    const language = settings.language || nav.language || "en-US";
+    const platform = settings.platform || nav.platform || "MacIntel";
+    const os = /win/i.test(platform) ? "win" : (/android/i.test(platform) ? "android" : (/ios|iphone|ipad/i.test(platform) ? "ios" : "mac"));
+    let timezone = settings.timezone || "";
+    if (!timezone) {
+      try {
+        timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+      } catch (_) {
+        timezone = "UTC";
+      }
+    }
+    return {
+      region,
+      language,
+      platform,
+      os,
+      timezone,
+      verifyFp: settings.verifyFp || readCookie("s_v_web_id", cookieString),
+      screenWidth: String(settings.screenWidth || screen.width || 1920),
+      screenHeight: String(settings.screenHeight || screen.height || 1080),
+      now: typeof settings.now === "function" ? settings.now : Date.now
+    };
+  }
+
   function baseParams(context, cursor) {
+    const browser = browserParameterContext(context);
     const params = new URLSearchParams({
+      WebIdLastTime: String(browser.now()),
       aid: "1988",
+      app_language: browser.language,
       app_name: "tiktok_web",
+      browser_language: browser.language,
+      browser_name: "Mozilla",
+      browser_online: "true",
+      browser_platform: browser.platform,
       channel: "tiktok_web",
-      device_platform: "web_pc",
+      cookie_enabled: "true",
       count: String(normalizePageSize(context.pageSize)),
-      cursor: cursor || "0"
+      cursor: cursor || "0",
+      device_platform: "web_pc",
+      focus_state: "true",
+      history_len: "3",
+      is_fullscreen: "false",
+      is_page_visible: "true",
+      os: browser.os,
+      priority_region: browser.region,
+      referer: "",
+      region: browser.region,
+      screen_height: browser.screenHeight,
+      screen_width: browser.screenWidth,
+      tz_name: browser.timezone
     });
+    if (browser.verifyFp) params.set("verifyFp", browser.verifyFp);
     const deviceId = optionalExactId(context.deviceId);
     const odinId = optionalExactId(context.odinId);
     if (deviceId) params.set("device_id", deviceId);
     if (odinId) params.set("odinId", odinId);
-    if (context.region) {
-      params.set("region", context.region);
-      params.set("priority_region", context.region);
-    }
-    if (context.language) {
-      params.set("app_language", context.language);
-      params.set("browser_language", context.language);
-    }
     return params;
   }
 
@@ -898,13 +949,16 @@
       params.set("secUid", validateSecUid(context.secUid));
       params.set("coverFormat", "2");
       params.set("needPinnedItemIds", "true");
+      params.set("post_item_list_request_type", "0");
       params.set("publicOnly", "false");
+      params.set("from_page", "user");
     } else if (kind === "favorites") {
       path = FAVORITES_PATH;
       params.set("secUid", validateSecUid(context.secUid));
       params.set("coverFormat", "2");
       params.set("needPinnedItemIds", "true");
       params.set("post_item_list_request_type", "0");
+      params.set("from_page", "user");
     } else if (kind === "collectionItems") {
       const id = collectionId(collection);
       if (!id) throw new CaptureError("В ответе коллекций есть элемент без ID", "INVALID_COLLECTION");
@@ -1041,57 +1095,111 @@
     return rawResponseHeader(response && response.headers, "content-type");
   }
 
-  async function fetchJson(fetchImpl, url, onResponse, strict, signal) {
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        signal,
-        headers: { accept: "application/json, text/plain, */*" },
-        // The capture content script records this response explicitly. The
-        // marker prevents the fetch hook from recording it a second time.
-        __unsaverCaptureSkipHook: true
-      });
-    } catch (_) {
+  async function fetchJson(fetchImpl, url, onResponse, strict, signal, retryOptions) {
+    const options = retryOptions || {};
+    const requestedAttempts = Number(options.getAttempts);
+    const attempts = Number.isFinite(requestedAttempts) && requestedAttempts >= 1
+      ? Math.floor(requestedAttempts)
+      : DEFAULT_GET_ATTEMPTS;
+    const requestedDelay = Number(options.retryDelayMs);
+    const baseDelay = Number.isFinite(requestedDelay) && requestedDelay >= 0
+      ? requestedDelay
+      : DEFAULT_RETRY_DELAY_MS;
+    const requestedMaxDelay = Number(options.maxRetryDelayMs);
+    const maxDelay = Number.isFinite(requestedMaxDelay) && requestedMaxDelay >= 0
+      ? requestedMaxDelay
+      : MAX_RETRY_DELAY_MS;
+    const sleepImpl = options.sleepImpl || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
       if (signal && signal.aborted) throw new CaptureError("Сбор отменён", "CANCELLED");
-      throw new CaptureError("Не удалось связаться с TikTok", "NETWORK_ERROR");
-    }
-    let text;
-    try {
-      text = await response.text();
-    } catch (_) {
-      throw new CaptureError("Не удалось прочитать ответ TikTok", "RESPONSE_ERROR");
-    }
-    if (typeof onResponse === "function") {
+      let response;
+      let text = "";
+      let fetchError = null;
+      let readError = null;
       try {
-        onResponse({
-          url,
+        response = await fetchImpl(url, {
           method: "GET",
-          status: response.status,
-          contentType: responseContentType(response),
+          credentials: "include",
+          cache: "no-store",
+          signal,
           headers: { accept: "application/json, text/plain, */*" },
-          responseHeaders: response.headers,
-          body: text,
-          bodyOmitted: !text.trim(),
-          requestBody: ""
+          // The capture content script records this response explicitly. The
+          // marker prevents the fetch hook from recording it a second time.
+          __unsaverCaptureSkipHook: true
         });
-      } catch (_) {
-        // A diagnostics callback must never interrupt the API walk.
+      } catch (error) {
+        fetchError = error;
       }
+      if (!fetchError) {
+        try {
+          text = await response.text();
+        } catch (error) {
+          readError = error;
+        }
+      }
+      const ok = response && (typeof response.ok === "boolean"
+        ? response.ok
+        : response.status >= 200 && response.status < 300);
+      let payload;
+      let invalidJson = false;
+      if (!fetchError && !readError && ok && text.trim()) {
+        try {
+          payload = parseJsonPreservingIds(text.replace(/^\s*for\s*\(\s*;;\s*\)\s*;/, ""));
+        } catch (_) {
+          invalidJson = true;
+        }
+      }
+      const retryable = Boolean(fetchError || readError || (response && response.status === 429) ||
+        (ok && (!text.trim() || invalidJson)));
+      if (retryable && attempt < attempts) {
+        if (signal && signal.aborted) throw new CaptureError("Сбор отменён", "CANCELLED");
+        const exponentialDelay = Math.min(maxDelay, baseDelay * (2 ** (attempt - 1)));
+        const retryAfter = Number(rawResponseHeader(response && response.headers, "retry-after"));
+        const delay = Number.isFinite(retryAfter) && retryAfter >= 0
+          ? Math.min(maxDelay, Math.max(exponentialDelay, retryAfter * 1000))
+          : exponentialDelay;
+        if (delay > 0) {
+          try {
+            await sleepImpl(delay);
+          } catch (_) {
+            if (signal && signal.aborted) throw new CaptureError("Сбор отменён", "CANCELLED");
+          }
+        }
+        continue;
+      }
+
+      // Only the final response is recorded. Intermediate throttling responses
+      // must not make an eventually complete capture look corrupt.
+      if (response && typeof onResponse === "function") {
+        try {
+          onResponse({
+            url,
+            method: "GET",
+            status: response.status,
+            contentType: responseContentType(response),
+            headers: { accept: "application/json, text/plain, */*" },
+            responseHeaders: response.headers,
+            body: text,
+            bodyOmitted: !text.trim(),
+            requestBody: ""
+          });
+        } catch (_) {
+          // A diagnostics callback must never interrupt the API walk.
+        }
+      }
+      if (fetchError) {
+        if (signal && signal.aborted) throw new CaptureError("Сбор отменён", "CANCELLED");
+        throw new CaptureError("Не удалось связаться с TikTok", "NETWORK_ERROR");
+      }
+      if (readError) throw new CaptureError("Не удалось прочитать ответ TikTok", "RESPONSE_ERROR");
+      if (!ok) throw new CaptureError(`TikTok вернул HTTP ${response.status}`, "HTTP_ERROR");
+      validateResponseErrorCode(response.headers, strict);
+      if (!text.trim()) throw new CaptureError("TikTok вернул пустой ответ", "EMPTY_RESPONSE");
+      if (invalidJson) throw new CaptureError("TikTok вернул не JSON", "INVALID_JSON");
+      return payload;
     }
-    const ok = typeof response.ok === "boolean"
-      ? response.ok
-      : response.status >= 200 && response.status < 300;
-    if (!ok) throw new CaptureError(`TikTok вернул HTTP ${response.status}`, "HTTP_ERROR");
-    validateResponseErrorCode(response.headers, strict);
-    if (!text.trim()) throw new CaptureError("TikTok вернул пустой ответ", "EMPTY_RESPONSE");
-    try {
-      return parseJsonPreservingIds(text.replace(/^\s*for\s*\(\s*;;\s*\)\s*;/, ""));
-    } catch (_) {
-      throw new CaptureError("TikTok вернул не JSON", "INVALID_JSON");
-    }
+    throw new CaptureError("TikTok вернул пустой ответ", "EMPTY_RESPONSE");
   }
 
   function idSet(values, label) {
@@ -1155,7 +1263,8 @@
           buildListUrl(context, kind, cursor, collection),
           settings.onResponse,
           strict,
-          settings.signal
+          settings.signal,
+          settings
         );
         const page = parseListPage(payload, kind, { strict });
         if (page.total) {
@@ -1284,6 +1393,8 @@
     if (!context) throw new CaptureError("Не найден secUid текущего аккаунта", "NO_ACCOUNT");
     const params = new URLSearchParams({
       aid: "1988",
+      // The recorded TikTok request and the page prototype both use action=2.
+      // Do not substitute an older README's action=0 without a new capture.
       action: "2",
       itemId: id,
       secUid: validateSecUid(context.secUid)
