@@ -9,66 +9,58 @@
   <body>
     <main>
       <h1>Unsaver</h1>
-      <p class="description">Instagram unsave с контролируемой паузой; TikTok capture и безопасное удаление вне коллекций.</p>
+      <p class="description">Удаление сохранённых публикаций Instagram: все сразу, последние N или только отмеченные галочками прямо на странице.</p>
 
-      <div class="field">
-        <label for="delay">Пауза между удалениями, мс</label>
-        <input id="delay" class="number-input" type="number" min="500" max="10000" step="100" value="1500" inputmode="numeric">
-      </div>
+      <section class="card">
+        <h2>Скорость</h2>
+        <div class="field">
+          <label for="delay">Пауза между удалениями, мс</label>
+          <input id="delay" class="number-input" type="number" min="500" max="10000" step="100" value="1500" inputmode="numeric">
+        </div>
 
-      <div class="field fast-field">
-        <label class="checkbox-label" for="fast-mode">
-          <input id="fast-mode" type="checkbox">
-          Быстрый режим (экспериментальный)
-        </label>
-        <p class="hint">250 мс между удалениями, 25 мс между страницами списка и не более 600 запросов за 5 минут. Запросы остаются последовательными; при HTTP 429 работа останавливается. Гарантии отсутствия бана нет.</p>
-      </div>
+        <div class="field fast-field">
+          <label class="checkbox-label" for="fast-mode">
+            <input id="fast-mode" type="checkbox">
+            Быстрый режим (экспериментальный)
+          </label>
+          <p class="hint">250 мс между удалениями, 25 мс между страницами списка и не более 600 запросов за 5 минут. Запросы остаются последовательными; при HTTP 429 работа останавливается. Гарантии отсутствия бана нет.</p>
+        </div>
+      </section>
 
-      <fieldset class="keep-settings">
-        <legend>Оставить в Saved</legend>
-        <div class="count-row">
-          <label for="keep-first">Первые добавленные</label>
-          <input id="keep-first" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
+      <section class="card">
+        <h2>Оставить в Saved</h2>
+        <fieldset class="keep-settings">
+          <legend class="visually-hidden">Диапазоны оставляемых публикаций</legend>
+          <div class="count-row">
+            <label for="keep-first">Первые добавленные</label>
+            <input id="keep-first" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
+          </div>
+          <div class="count-row">
+            <label for="keep-last">Последние добавленные</label>
+            <input id="keep-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
+          </div>
+        </fieldset>
+        <div class="field quick-field">
+          <label for="remove-last">Быстрый тест: удалить только последние</label>
+          <input id="remove-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
+          <p class="hint">0 — обычный режим. 5 — только до 5 newest-saved (первые 5 в newest-first выдаче Instagram), без остальных страниц. Для быстрого теста оба диапазона должны быть 0.</p>
         </div>
-        <div class="count-row">
-          <label for="keep-last">Последние добавленные</label>
-          <input id="keep-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
-        </div>
-      </fieldset>
-      <div class="field quick-field">
-        <label for="remove-last">Быстрый тест: удалить только последние</label>
-        <input id="remove-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
-        <p class="hint">0 — обычный режим. 5 — только до 5 newest-saved (первые 5 в newest-first выдаче Instagram), без остальных страниц. Для быстрого теста оба диапазона должны быть 0.</p>
-      </div>
-      <p class="hint">0 — не оставлять. «Первые добавленные» — oldest-saved; «Последние добавленные» — newest-saved. При newest-first API первые добавленные берутся с конца списка. Если заданы оба поля, останутся оба диапазона, а не только второе число.</p>
+        <p class="hint">0 — не оставлять. «Первые добавленные» — oldest-saved; «Последние добавленные» — newest-saved. При newest-first API первые добавленные берутся с конца списка. Если заданы оба поля, останутся оба диапазона, а не только второе число.</p>
+      </section>
 
-      <fieldset class="keep-settings tiktok-settings">
-        <legend>TikTok: оставить в Saved</legend>
-        <div class="count-row">
-          <label for="tiktok-keep-first">keepFirst — конец Saved API</label>
-          <input id="tiktok-keep-first" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
-        </div>
-        <div class="count-row">
-          <label for="tiktok-keep-last">keepLast — начало Saved API</label>
-          <input id="tiktok-keep-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
-        </div>
-      </fieldset>
-      <div class="field quick-field tiktok-settings">
-        <label for="tiktok-remove-last">TikTok: пробный режим — удалить только первые</label>
-        <input id="tiktok-remove-last" class="number-input" type="number" min="0" max="1000000" step="1" value="0" inputmode="numeric">
-        <p class="hint">0 — обычный режим. Например, 5 ограничивает запуск пятью первыми ID в порядке Saved API. Для пробного режима оба TikTok-диапазона должны быть 0. Порядок берётся из API, без сортировки по createTime.</p>
-      </div>
-      <p class="hint">Для TikTok диапазоны применяются к полному Saved-списку до исключения известных коллекций. При пересечении диапазонов удаление останавливается, чтобы ничего не потерять.</p>
       <p id="settings-status" class="settings-status" role="status" aria-live="polite"></p>
       <button id="save" class="save-button" type="button">Сохранить настройки</button>
       <p class="hint">Пауза применяется к unsave. Обычный режим использует 1500 мс; быстрый режим включается отдельным переключателем выше. Меньшая пауза увеличивает нагрузку на сервис.</p>
 
-      <ol class="instructions">
-        <li>Войдите в Instagram в этом профиле Chrome.</li>
-        <li>Откройте <code>/ваш-username/saved/all-posts/</code>.</li>
-        <li>Нажмите «Удалить сохранённые» и подтвердите действие.</li>
-      </ol>
-      <p class="hint">После запуска на панели Instagram появится кнопка «Диагностика JSON» для скачивания отчёта.</p>
+      <section class="card">
+        <h2>Как пользоваться</h2>
+        <ol class="instructions">
+          <li>Войдите в Instagram в этом профиле Chrome.</li>
+          <li>Откройте <code>/ваш-username/saved/all-posts/</code>.</li>
+          <li>Нажмите «Удалить сохранённые» и подтвердите действие — или отметьте нужные публикации галочками и нажмите «Удалить» в нижней панели.</li>
+        </ol>
+        <p class="hint">После запуска на панели Instagram появится кнопка «Диагностика JSON» для скачивания отчёта.</p>
+      </section>
 
       <a href="https://www.instagram.com/" target="_blank" rel="noopener noreferrer">Открыть Instagram</a>
       <p class="warning">Расширение не запрашивает пароль и не отправляет данные на свой сервер. Автоматизация может нарушать правила Instagram; пауза не гарантирует отсутствие блокировки.</p>

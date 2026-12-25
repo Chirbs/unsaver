@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Unsaver",
-  "version": "1.3.1",
-  "description": "Instagram unsave с контролируемой скоростью, TikTok capture в очищенный JSON и удаление всех сохранённых постов либо только постов вне коллекций.",
+  "version": "2.0.0",
+  "description": "Удаление сохранённых публикаций Instagram прямо на странице сохранённого: все сразу, последние N или только выбранные вручную галочками.",
   "permissions": [
     "storage"
   ],
@@ -20,29 +20,6 @@
         "src/content.css"
       ],
       "run_at": "document_idle"
-    },
-    {
-      "matches": [
-        "https://www.tiktok.com/*"
-      ],
-      "js": [
-        "src/tiktok-settings.js"
-      ],
-      "run_at": "document_start"
-    },
-    {
-      "matches": [
-        "https://www.tiktok.com/*"
-      ],
-      "js": [
-        "src/tiktok-capture-core.js",
-        "src/tiktok-content.js"
-      ],
-      "css": [
-        "src/tiktok-content.css"
-      ],
-      "run_at": "document_start",
-      "world": "MAIN"
     }
   ],
   "action": {
