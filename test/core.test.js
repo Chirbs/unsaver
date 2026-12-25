@@ -732,3 +732,67 @@ test("GraphQL errors never fall back to the retired REST unsave route", async ()
   assert.equal(urls.some((url) => url.includes("/api/v1/web/save/")), false);
   assert.equal(urls.filter((url) => url === `${Core.BASE_URL}${Core.GRAPHQL_PATH}`).length, 1);
 });
+
+test("extractMediaCode reads shortcodes from saved items", () => {
+  assert.equal(Core.extractMediaCode({ media: { code: "Ab_c-1" } }), "Ab_c-1");
+  assert.equal(Core.extractMediaCode({ node: { shortcode: "xyz123" } }), "xyz123");
+  assert.equal(Core.extractMediaCode({ media_item: { code: "QwErTy" } }), "QwErTy");
+  assert.equal(Core.extractMediaCode({ id: "123_456" }), "");
+  assert.equal(Core.extractMediaCode(null), "");
+  assert.equal(Core.extractMediaCode({ media: { code: "ab" } }), "");
+});
+
+test("listMedia returns id and code pairs across pages", async () => {
+  const client = clientWithFetch(async (url) => {
+    if (url.includes("max_id=c1")) {
+      return jsonResponse(200, {
+        items: [{ media: { pk: 333, code: "CCC333" } }],
+        more_available: false
+      });
+    }
+    return jsonResponse(200, {
+      items: [
+        { media: { pk: 111, code: "AAA111" } },
+        { media: { pk: 222, code: "BBB222" } }
+      ],
+      more_available: true,
+      next_max_id: "c1"
+    });
+  });
+
+  const entries = await client.listMedia();
+  assert.deepEqual(entries, [
+    { id: "111", code: "AAA111" },
+    { id: "222", code: "BBB222" },
+    { id: "333", code: "CCC333" }
+  ]);
+});
+
+test("unsaveMany dedupes ids and counts 404 as skipped", async () => {
+  const posted = [];
+  const client = clientWithFetch(async (url, options) => {
+    if (url.includes("/api/v1/feed/saved/posts/")) {
+      return jsonResponse(200, { items: [], more_available: false });
+    }
+    const id = mediaIdFromRequest(options);
+    posted.push(id);
+    if (id === "222") return jsonResponse(404, { message: "Not found" });
+    return jsonResponse(200, { status: "ok" });
+  });
+
+  const result = await client.unsaveMany(["111", "222", "111"]);
+  assert.deepEqual(posted, ["111", "222"]);
+  assert.deepEqual(result, { total: 2, remove: 2, kept: 0, unsaved: 1, skipped: 1 });
+});
+
+test("unsaveMany with no valid ids makes no requests", async () => {
+  let calls = 0;
+  const client = clientWithFetch(async () => {
+    calls += 1;
+    return jsonResponse(200, { status: "ok" });
+  });
+
+  const result = await client.unsaveMany([]);
+  assert.deepEqual(result, { total: 0, remove: 0, kept: 0, unsaved: 0, skipped: 0 });
+  assert.equal(calls, 0);
+});

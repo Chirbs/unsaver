@@ -598,6 +598,19 @@
     return "";
   }
 
+  function extractMediaCode(item) {
+    if (!item || typeof item !== "object") return "";
+    const candidates = [item.media, item.node, item.media_item, item];
+    for (const candidate of candidates) {
+      if (!candidate || typeof candidate !== "object") continue;
+      for (const key of ["code", "shortcode"]) {
+        const value = candidate[key];
+        if (typeof value === "string" && /^[A-Za-z0-9_-]{4,}$/.test(value)) return value;
+      }
+    }
+    return "";
+  }
+
   function firstValue(...values) {
     for (const value of values) {
       if (value !== undefined && value !== null && value !== "") return value;
@@ -964,9 +977,9 @@
       return validateUnsaveResponse(payload, mediaId);
     }
 
-    async listIds(onProgress, limit) {
+    async listEntries(onProgress, limit) {
       const maxIds = normalizeCount(limit || 0);
-      const ids = [];
+      const entries = [];
       const seenIds = new Set();
       const seenCursors = new Set();
       let cursor = "";
@@ -997,20 +1010,20 @@
           const id = extractMediaId(item);
           if (id && !seenIds.has(id)) {
             seenIds.add(id);
-            ids.push(id);
-            if (maxIds > 0 && ids.length >= maxIds) break;
+            entries.push({ id, code: extractMediaCode(item) });
+            if (maxIds > 0 && entries.length >= maxIds) break;
           }
         }
 
         page += 1;
         if (onProgress) {
-          onProgress({ stage: "listing", page, count: ids.length });
+          onProgress({ stage: "listing", page, count: entries.length });
         }
 
         // A recent-items run does not need the remaining pages. In particular,
         // do not require a cursor once enough unique IDs have been collected.
-        if (maxIds > 0 && ids.length >= maxIds) return ids;
-        if (!parsed.hasMore) return ids;
+        if (maxIds > 0 && entries.length >= maxIds) return entries;
+        if (!parsed.hasMore) return entries;
         if (!parsed.nextMaxId) {
           throw new UnsaverError("Instagram не вернул курсор для следующей страницы списка");
         }
@@ -1024,8 +1037,17 @@
 
       // Quick diagnostics are deliberately bounded to one page. Returning
       // partial IDs is safer than walking the entire feed to find enough items.
-      if (maxIds > 0) return ids;
+      if (maxIds > 0) return entries;
       throw new UnsaverError("Список сохранённых публикаций слишком большой или пагинация не завершается");
+    }
+
+    async listIds(onProgress, limit) {
+      const entries = await this.listEntries(onProgress, limit);
+      return entries.map((entry) => entry.id);
+    }
+
+    async listMedia(onProgress, limit) {
+      return this.listEntries(onProgress, limit);
     }
 
     async listAll(onProgress) {
@@ -1065,6 +1087,23 @@
         });
       }
 
+      const { unsaved, skipped } = await this.unsaveIds(idsToUnsave, kept, ids.length, onProgress);
+
+      const result = {
+        total: ids.length,
+        remove: idsToUnsave.length,
+        kept,
+        unsaved,
+        skipped
+      };
+      if (quick) {
+        result.mode = "recent";
+        result.limit = this.removeLast;
+      }
+      return result;
+    }
+
+    async unsaveIds(idsToUnsave, kept, total, onProgress) {
       let unsaved = 0;
       let skipped = 0;
       let consecutiveNotFound = 0;
@@ -1131,23 +1170,40 @@
           error.skipped = skipped;
           error.notConfirmed = idsToUnsave.length - unsaved - skipped;
           error.kept = kept;
-          error.total = ids.length;
+          error.total = total;
         }
         throw error;
       }
 
-      const result = {
-        total: ids.length,
-        remove: idsToUnsave.length,
-        kept,
-        unsaved,
-        skipped
-      };
-      if (quick) {
-        result.mode = "recent";
-        result.limit = this.removeLast;
+      return { unsaved, skipped };
+    }
+
+    async unsaveMany(mediaIds, onProgress) {
+      this.throwIfCancelled();
+      if (!this.getCsrfToken()) {
+        throw new UnsaverError("Не найден csrftoken. Обновите Instagram и убедитесь, что вы вошли в аккаунт");
       }
-      return result;
+
+      const seen = new Set();
+      const ids = [];
+      for (const value of Array.isArray(mediaIds) ? mediaIds : []) {
+        const id = mediaIdString(value);
+        if (/^\d+$/.test(id) && !seen.has(id)) {
+          seen.add(id);
+          ids.push(id);
+        }
+      }
+
+      if (ids.length === 0) {
+        return { total: 0, remove: 0, kept: 0, unsaved: 0, skipped: 0 };
+      }
+
+      if (onProgress) {
+        onProgress({ stage: "selected", total: ids.length, remove: ids.length, kept: 0 });
+      }
+
+      const { unsaved, skipped } = await this.unsaveIds(ids, 0, ids.length, onProgress);
+      return { total: ids.length, remove: ids.length, kept: 0, unsaved, skipped };
     }
   }
 
@@ -1178,6 +1234,7 @@
     isAllowedGraphqlScriptUrl,
     validateUnsaveResponse,
     extractMediaId,
+    extractMediaCode,
     normalizeCount,
     normalizeDelay,
     normalizeListDelay,

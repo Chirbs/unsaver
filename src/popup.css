@@ -1,8 +1,33 @@
 :root {
-  color-scheme: light;
+  --bg: #ffffff;
+  --surface: #fafafa;
+  --text: #262626;
+  --muted: #737373;
+  --border: #dbdbdb;
+  --border-soft: #efefef;
+  --accent: #0095f6;
+  --primary: #0077cc;
+  --primary-hover: #0063ab;
+  --error-text: #c13584;
+  color-scheme: light dark;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background: #ffffff;
-  color: #262626;
+  background: var(--bg);
+  color: var(--text);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #262626;
+    --surface: #1a1a1a;
+    --text: #f5f5f5;
+    --muted: #a8a8a8;
+    --border: #363636;
+    --border-soft: #2c2c2c;
+    --accent: #4db8ff;
+    --primary: #1a9fff;
+    --primary-hover: #4db8ff;
+    --error-text: #ff8a80;
+  }
 }
 
 body {
@@ -19,6 +44,12 @@ h1 {
   font-size: 22px;
 }
 
+h2 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
 .description,
 .hint,
 .warning,
@@ -28,12 +59,25 @@ h1 {
 }
 
 .description {
-  margin: 0 0 18px;
-  color: #737373;
+  margin: 0 0 16px;
+  color: var(--muted);
+}
+
+.card {
+  margin-bottom: 16px;
+  padding: 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.card .field:last-child,
+.card .hint:last-child {
+  margin-bottom: 0;
 }
 
 .field {
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 label,
@@ -44,13 +88,30 @@ legend {
   font-weight: 600;
 }
 
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
 .number-input {
   width: 120px;
   min-height: 36px;
   padding: 6px 8px;
-  border: 1px solid #dbdbdb;
-  border-radius: 7px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
   font: inherit;
+  font-size: 16px;
+}
+
+.number-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .number-input:disabled {
@@ -69,13 +130,14 @@ legend {
   width: 18px;
   height: 18px;
   margin: 0;
+  accent-color: var(--accent);
 }
 
 .fast-field {
   padding: 10px;
-  border: 1px solid #efefef;
+  border: 1px solid var(--border-soft);
   border-radius: 9px;
-  background: #fafafa;
+  background: var(--bg);
 }
 
 .fast-field .hint {
@@ -84,13 +146,8 @@ legend {
 
 .keep-settings {
   margin: 0 0 10px;
-  padding: 12px;
-  border: 1px solid #efefef;
-  border-radius: 9px;
-}
-
-.keep-settings legend {
-  padding: 0 4px;
+  padding: 0;
+  border: 0;
 }
 
 .count-row {
@@ -112,30 +169,44 @@ legend {
 
 .hint {
   margin: 8px 0 12px;
-  color: #8e8e8e;
+  color: var(--muted);
 }
 
 .settings-status {
   min-height: 17px;
   margin: 7px 0 10px;
-  color: #737373;
+  color: var(--muted);
 }
 
 .settings-status.error {
-  color: #c13584;
+  color: var(--error-text);
 }
 
 .save-button {
   width: 100%;
-  min-height: 36px;
+  min-height: 44px;
   padding: 7px 12px;
   border: 0;
-  border-radius: 7px;
-  background: #ed4956;
+  border-radius: 8px;
+  background: var(--primary);
   color: #ffffff;
   cursor: pointer;
   font: inherit;
   font-weight: 600;
+  transition: background-color 150ms ease, transform 150ms ease;
+}
+
+.save-button:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+
+.save-button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.save-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .save-button:disabled {
@@ -144,7 +215,7 @@ legend {
 }
 
 .instructions {
-  margin: 16px 0;
+  margin: 0 0 8px;
   padding-left: 20px;
   font-size: 12px;
   line-height: 1.5;
@@ -155,13 +226,23 @@ code {
 }
 
 a {
-  color: #0095f6;
+  color: var(--accent);
   font-size: 13px;
 }
 
 .warning {
   margin: 16px 0 0;
   padding-top: 12px;
-  border-top: 1px solid #efefef;
-  color: #8e8e8e;
+  border-top: 1px solid var(--border-soft);
+  color: var(--muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .save-button {
+    transition: none;
+  }
+
+  .save-button:active:not(:disabled) {
+    transform: none;
+  }
 }
